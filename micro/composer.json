@@ -1,0 +1,20 @@
+{
+    "name": "axguowen/think-webworker-micro",
+    "description": "Standalone single-binary runtime: embed PHP + Workerman and boot an external, unmodified ThinkPHP 6.1/8 project.",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.0",
+        "ext-fileinfo": "*",
+        "workerman/workerman": "^4.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "ThinkWebworker\\Bridge\\": "src/"
+        }
+    },
+    "config": {
+        "preferred-install": "dist"
+    },
+    "minimum-stability": "stable"
+}
