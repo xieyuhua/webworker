@@ -47,6 +47,30 @@ class Webworker
     protected $app;
 
     /**
+     * 是否开启每请求 CPU 剖析
+     * @var bool
+     */
+    protected $profileEnabled = false;
+
+    /**
+     * 剖析日志文件
+     * @var string
+     */
+    protected $profileLog = '';
+
+    /**
+     * 每多少个请求采样一次
+     * @var int
+     */
+    protected $profileEvery = 1;
+
+    /**
+     * 采样计数
+     * @var int
+     */
+    protected $profileCounter = 0;
+
+    /**
      * 架构函数
      * @access public
      * @param array $options 单个应用配置
@@ -75,6 +99,20 @@ class Webworker
         $this->worker->onWorkerStart = [$this, 'onWorkerStart'];
         // 接收消息回调
         $this->worker->onMessage = [$this, 'onMessage'];
+
+        // 每请求 CPU 剖析(调试)
+        if (!empty($this->options['profile'])) {
+            $this->profileEnabled = true;
+            $this->profileEvery   = max(1, (int) ($this->options['profile_every'] ?? 1));
+            $baseDir = $this->options['runtime_base'] ?? '';
+            if ($baseDir === '') {
+                $baseDir = $this->appDir . 'runtime' . DIRECTORY_SEPARATOR . 'webworker' . DIRECTORY_SEPARATOR;
+            }
+            if (!is_dir($baseDir)) {
+                @mkdir($baseDir, 0755, true);
+            }
+            $this->profileLog = $baseDir . $this->options['name'] . '.cpu.log';
+        }
     }
 
     /**
@@ -142,9 +180,12 @@ class Webworker
      */
     public function onMessage(TcpConnection $connection, Request $request): void
     {
+        // 记录本次请求起点(CPU 用时 + wall time)
+        $profileStart = $this->profileEnabled ? $this->profileStart() : null;
+
         // 静态文件支持(命中也计入 request_limit)
         if (!empty($this->options['static_support']) && $this->serveStatic($connection, $request)) {
-            $this->afterRequest();
+            $this->afterRequest($profileStart, $request, 304);
             return;
         }
 
@@ -184,7 +225,7 @@ class Webworker
             $keepAlive = $request->header('connection');
             if (($keepAlive === null && $request->protocolVersion() === '1.1') || strtolower((string) $keepAlive) === 'keep-alive') {
                 $connection->send($workerResponse);
-                $this->afterRequest();
+                $this->afterRequest($profileStart, $request, $response->getCode());
                 return;
             }
             // 响应并关闭连接
@@ -193,7 +234,7 @@ class Webworker
             $this->handleException($connection, $e);
         }
 
-        $this->afterRequest();
+        $this->afterRequest($profileStart, $request, 500);
     }
 
     /**
@@ -201,14 +242,76 @@ class Webworker
      * @access protected
      * @return void
      */
-    protected function afterRequest(): void
+    protected function afterRequest($profileStart = null, ?Request $request = null, int $code = 0): void
     {
+        // 每请求 CPU 剖析
+        if ($profileStart !== null && (++$this->profileCounter % $this->profileEvery === 0)) {
+            $this->writeProfile($profileStart, $request, $code);
+        }
+
         // 请求一定数量后退出进程重开, 防止内存溢出
         static $requestCount = 0;
         $limit = (int) $this->options['request_limit'];
         if (DIRECTORY_SEPARATOR !== '\\' && $limit > 0 && ++$requestCount > $limit) {
             Worker::stopAll();
         }
+    }
+
+    /**
+     * 记录剖析起点(CPU 微秒 + wall 时间)
+     * @access protected
+     * @return array
+     */
+    protected function profileStart(): array
+    {
+        $ru = \getrusage();
+        return [
+            'u' => $ru['ru_utime.tv_sec'] * 1000000 + $ru['ru_utime.tv_usec'],
+            's' => $ru['ru_stime.tv_sec'] * 1000000 + $ru['ru_stime.tv_usec'],
+            'w' => \microtime(true),
+        ];
+    }
+
+    /**
+     * 将一次请求的 CPU / wall 用时写入剖析日志
+     * @access protected
+     * @param array        $start
+     * @param Request|null $request
+     * @param int          $code
+     * @return void
+     */
+    protected function writeProfile(array $start, ?Request $request, int $code): void
+    {
+        $ru = \getrusage();
+        $u = $ru['ru_utime.tv_sec'] * 1000000 + $ru['ru_utime.tv_usec'];
+        $s = $ru['ru_stime.tv_sec'] * 1000000 + $ru['ru_stime.tv_usec'];
+
+        $cpuUser = (int) ($u - $start['u']);
+        $cpuSys  = (int) ($s - $start['s']);
+        $wall    = (int) round((\microtime(true) - $start['w']) * 1000000);
+        $cpu     = $cpuUser + $cpuSys;
+
+        $uri    = $request ? $request->path() : '-';
+        $method = $request ? $request->method() : '-';
+        $mem    = \memory_get_usage();
+        $peak   = \memory_get_peak_usage();
+
+        $line = \sprintf(
+            "%s\tpid=%d\tcode=%d\t%s %s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tsys_ratio=%.2f\tmem=%d\tpeak=%d\n",
+            \date('Y-m-d H:i:s'),
+            \getmypid(),
+            $code,
+            $method,
+            $uri,
+            $wall,
+            $cpu,
+            $cpuUser,
+            $cpuSys,
+            $cpu > 0 ? $cpuSys / $cpu : 0,
+            $mem,
+            $peak
+        );
+        @\file_put_contents($this->profileLog, $line, \FILE_APPEND | \LOCK_EX);
     }
 
     /**

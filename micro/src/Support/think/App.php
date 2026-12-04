@@ -23,6 +23,12 @@ class App extends \think\App
     protected $defaultBind;
 
     /**
+     * 默认绑定标识的最终类名集合(预计算, 避免每请求 array_flip)
+     * @var array|null
+     */
+    protected $defaultAliases;
+
+    /**
      * 架构方法
      * @access public
      * @param string $rootPath 应用根目录
@@ -81,18 +87,18 @@ class App extends \think\App
      */
     protected function initContainer()
     {
-        // 首次运行(初始化后第一个请求): 记录默认绑定, 并继续正常初始化,
+        // 首次运行(初始化后第一个请求): 记录默认绑定并预计算别名集合,
         // 不能直接 return, 否则第一个请求不会触发各实例的 initDefaultData, 导致基线被污染。
         if (is_null($this->defaultBind)) {
             $this->defaultBind = $this->bind;
+            // 预计算最终类名集合(仅字符串映射, bind 中可能存在闭包值)
+            $this->defaultAliases = array_flip(array_filter($this->bind, 'is_string'));
         } else {
             // 后续请求: 恢复默认绑定
             $this->bind = $this->defaultBind;
-            // 获取全部绑定的最终类名(仅字符串映射, bind 中可能存在闭包值)
-            $aliases = array_flip(array_filter($this->bind, 'is_string'));
-            // 移除不在默认绑定中的实例
+            // 移除不在默认绑定中的实例(复用预计算集合)
             foreach ($this->instances as $name => $instance) {
-                if (!isset($aliases[$name])) {
+                if (!isset($this->defaultAliases[$name])) {
                     $this->delete($name);
                 }
             }
@@ -111,8 +117,14 @@ class App extends \think\App
      */
     protected function initInstances()
     {
+        // 按类缓存"是否实现 initDefaultData", 避免每请求对每个实例重复反射
+        static $hasInitDefaultData = [];
         foreach ($this->instances as $name => $instance) {
-            if (method_exists($instance, 'initDefaultData')) {
+            $class = get_class($instance);
+            if (!isset($hasInitDefaultData[$class])) {
+                $hasInitDefaultData[$class] = method_exists($instance, 'initDefaultData');
+            }
+            if ($hasInitDefaultData[$class]) {
                 $instance->initDefaultData();
             }
         }

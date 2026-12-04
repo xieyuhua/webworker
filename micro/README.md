@@ -134,9 +134,29 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 | `--max-package-size` | 单请求最大字节 |
 | `--db-heart-interval` | 数据库连接心跳（秒，0 关闭） |
 | `--daemon` | 守护进程模式 |
+| `--profile` | 开启每请求 CPU 剖析（写入 `<name>.cpu.log`） |
+| `--profile-every=N` | 每 N 个请求采样一次（默认 1） |
 
 > 弃用告警默认关闭（避免第三方库在新 PHP 上刷屏）。排查时可用环境变量
 > `WEBWORKER_SHOW_DEPRECATIONS=true` 或在 `webworker.env` 配置 `WEBWORKER_SHOW_DEPRECATIONS=true` 开启。
+
+### 每请求 CPU 剖析（判定 CPU 是计算还是框架/IO）
+
+用 `--profile` 启动后，每个请求的 CPU 用时写入 `<app>/runtime/webworker/<name>.cpu.log`，每行包含：
+`wall_us`（实际耗时）、`cpu_us`（CPU 时间）、`user_us`（用户态）、`sys_us`（系统态）、`sys_ratio`、`mem/peak`。
+
+判读方法：
+- **`user_us` 占绝大头** → 用户态计算。再对比"零业务路由"的基线：真实接口远高于基线，说明是**业务计算**主导（换框架不加速，应优化代码/加机器/队列）；若与基线接近，则是**框架/引导开销**主导（常驻已吃到红利）。
+- **`sys_ratio` 高 / `sys_us` 明显** → 系统调用、网络、IO 等待为主（`strace -c -p <pid>` 可进一步定位）。
+- `wall_us` 远大于 `cpu_us` → 进程在等待（IO/锁），CPU 没被真正吃满。
+
+示例（某 TP8 零业务路由，单 worker 顺序请求，仅供参考）：
+
+```
+GET /bench  wall_us≈347  cpu_us≈347  user_us≈224  sys_us≈123
+```
+
+即约 2/3 在用户态（主要是 TP 路由/中间件/响应构建），1/3 在网络 syscall —— 桥接层自身占比很小。
 
 ## 多应用模式（think-multi-app）
 

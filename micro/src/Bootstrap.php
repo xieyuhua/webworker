@@ -185,12 +185,14 @@ class Bootstrap
             'pid-file' => 'pid_file',
             'log-file' => 'log_file',
             'runtime-base' => 'runtime_base',
+            'profile-every' => 'profile_every',
         ];
         $flagKeys = [
             'static' => 'static_support',
             'daemon' => 'daemonize',
+            'profile' => 'profile',
         ];
-        $intKeys = ['port', 'count', 'request_limit', 'max_package_size', 'db_heart_interval'];
+        $intKeys = ['port', 'count', 'request_limit', 'max_package_size', 'db_heart_interval', 'profile_every'];
 
         $count = count($argv);
         for ($i = 1; $i < $count; $i++) {

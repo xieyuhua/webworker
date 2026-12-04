@@ -31,7 +31,8 @@ think-webworker-micro 是 **常驻内存 + 单文件二进制** 运行时。相�
 
 **判断方法**
 - `htop` / `top`:CPU 满但 RPS 卡在低位(FPM 冷启动)→ 常驻收益大;CPU 与 RPS 近似线性(算力饱和)→ 收益有限。
-- 用 profiler(Blackfire / Xdebug / 采样)确认 CPU 是否花在引导或业务计算上。
+- **用内置剖析** `--profile`(见 [README](../README.md#每请求-cpu-剖析判定-cpu-是计算还是框架io)):每个请求的 `user_us` / `sys_us` 写入 `<name>.cpu.log`。`user_us` 占大头=计算;`sys_us`/`sys_ratio` 高=IO/syscall;与"零业务路由"基线对比即可区分业务计算 vs 框架开销。
+- 需要更细的调用栈时,再用 `phpspy` / `perf` 采样(静态二进制装不了 xdebug 扩展)。
 
 ---
 

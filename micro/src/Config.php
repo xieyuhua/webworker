@@ -30,6 +30,8 @@ class Config
         'dir', 'host', 'port', 'name', 'count', 'static_support',
         'max_package_size', 'request_limit', 'db_heart_interval',
         'app_entrance_files', 'runtime_dir',
+        // 调试/剖析项(各应用可单独开启)
+        'show_deprecations', 'profile', 'profile_every',
     ];
 
     /**
@@ -55,6 +57,10 @@ class Config
             'runtime_base' => '',
             // 是否显示弃用(DEPRECATED)告警。默认关闭, 避免第三方库在新 PHP 上的弃用提示刷屏
             'show_deprecations' => false,
+            // 是否记录每请求 CPU 剖析(写入 <name>.cpu.log, 用于判定 CPU 是计算还是框架/IO)
+            'profile' => false,
+            // 每多少个请求采样一次(默认 1)
+            'profile_every' => 1,
         ];
     }
 
@@ -170,6 +176,8 @@ ENV;
             'WEBWORKER_LOG_FILE' => ['log_file', 'string'],
             'WEBWORKER_RUNTIME_BASE' => ['runtime_base', 'string'],
             'WEBWORKER_SHOW_DEPRECATIONS' => ['show_deprecations', 'bool'],
+            'WEBWORKER_PROFILE' => ['profile', 'bool'],
+            'WEBWORKER_PROFILE_EVERY' => ['profile_every', 'int'],
         ];
         foreach ($globalMap as $envKey => [$key, $type]) {
             if (isset($map[$envKey]) && $map[$envKey] !== '') {
@@ -361,6 +369,11 @@ ENV;
             $norm['max_package_size'] = (int) $norm['max_package_size'];
             $norm['db_heart_interval'] = (int) $norm['db_heart_interval'];
             $norm['static_support'] = (bool) $norm['static_support'];
+            $norm['show_deprecations'] = (bool) ($norm['show_deprecations'] ?? false);
+            $norm['profile'] = (bool) ($norm['profile'] ?? false);
+            $norm['profile_every'] = max(1, (int) ($norm['profile_every'] ?? 1));
+            // 运行时基准目录(用于剖析/status 日志落盘)
+            $norm['runtime_base'] = $globals['runtime_base'] ?? '';
             if (!is_array($norm['app_entrance_files'])) {
                 $norm['app_entrance_files'] = [];
             }
