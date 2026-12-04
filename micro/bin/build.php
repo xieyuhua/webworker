@@ -108,8 +108,8 @@ if (!is_file($sfxFile) || filesize($sfxFile) < 1000000) {
 if (!is_dir($srcDir)) {
     fail('未找到 src 目录: ' . $srcDir);
 }
-if (!is_dir($srcDir . DIRECTORY_SEPARATOR . 'Workerman')) {
-    fail('未找到内置 Workerman(src/Workerman)');
+if (!is_dir($srcDir . DIRECTORY_SEPARATOR . 'Runtime')) {
+    fail('未找到内置运行时(src/Runtime)');
 }
 if (is_file($pharFile)) {
     @unlink($pharFile);
@@ -137,7 +137,7 @@ $phar->setStub($stub);
 $phar->stopBuffering();
 
 // 注意: 不要对 phar 做逐文件 GZ 压缩。
-// Workerman 使用多进程 fork, 压缩 phar 的 zlib 解压状态在 fork 后不共享,
+// 运行时使用多进程 fork, 压缩 phar 的 zlib 解压状态在 fork 后不共享,
 // 并发读取会触发 "crc32 mismatch / internal corruption of phar"。
 info('app.phar 构建完成: ' . number_format(filesize($pharFile) / 1048576, 2) . ' MB, 文件数 ' . count($files));
 unset($phar);

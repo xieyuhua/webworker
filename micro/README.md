@@ -1,0 +1,162 @@
+# think-webworker-micro
+
+把 **PHP 运行时 + 内置异步引擎 + ThinkPHP 桥接层** 全部内嵌进 **单个 Linux 二进制**，
+运行时按目录加载一个或多个 **外部、未改动** 的 ThinkPHP 6.1 / 8 项目。
+目标机 **无需安装 PHP**，目标项目 **无需任何改动**（不改 vendor，不改业务代码）。
+
+> 本目录是独立运行时，与仓库原有的 `src/`（ThinkPHP 扩展库）互不影响。
+
+## 特性
+
+- 一个二进制托管 **多个项目目录**（多目录）：如同时跑一个 TP6 项目和一个 TP8 项目
+- 每个项目可各自监听独立端口、独立配置
+- 自动识别项目框架版本（6.1 / 8.x）
+- 支持 ThinkPHP **多应用模式**（think-multi-app，无需额外配置）
+- 支持 Cookie / Session / 静态文件 / keep-alive
+- 配置来源：环境变量 / 配置文件（webworker.env）/ 命令行，优先级从低到高
+- 首次无配置时自动生成 `webworker.env` 模板
+- 进程模型：多进程、守护进程、reload / status / stop
+- 内置异步引擎已合并进 `src/Runtime`（命名空间 `ThinkWebworker\Bridge\Runtime`），全部源码在框架内，不依赖 vendor
+
+## 目录结构
+
+```
+micro/
+├── src/
+│   ├── Bootstrap.php              # 启动器: argv / 配置 / 多应用 / Worker 编排
+│   ├── Config.php                 # 配置解析(默认/环境变量/文件/命令行)
+│   ├── Server/Webworker.php       # HTTP Worker: 请求->ThinkPHP->响应
+│   ├── Support/think/*            # ThinkPHP 桥接类(App/Request/Cookie/...)
+│   ├── Support/http/Response.php  # HTTP 响应(动态 cookie 下发)
+│   └── Runtime/                   # 内置异步引擎(原 Workerman 4.1 合并而来)
+├── bin/
+│   ├── build.php                  # 构建: 打包 phar + 拼接 micro.sfx
+│   └── build.sh                   # 构建封装
+├── build/micro.sfx                # (构建时自动下载) PHP 8.2 micro 运行时
+└── dist/                          # 构建产物
+    ├── app.phar
+    └── think-webworker            # 单文件二进制
+```
+
+## 构建
+
+在 Linux / WSL / macOS 中执行（会用到 `php` >= 8.0 仅用于打包，产物为 Linux x86_64 可执行文件）：
+
+```bash
+bash micro/bin/build.sh
+# 或
+php -d phar.readonly=0 micro/bin/build.php
+```
+
+构建脚本会自动下载 `php-8.2.18-micro-linux-x86_64`（内置
+`pcntl,posix,sockets,openssl,mbstring,fileinfo,PDO,pdo_mysql,mysqlnd,redis,tokenizer,xml,zip` 等扩展），
+打包 `src/` 为 phar 并拼接为 `micro/dist/think-webworker`。
+
+产物复制到目标服务器即可运行，无需安装 PHP。
+
+## 使用
+
+### 1. 最简单：直接指定项目目录
+
+```bash
+./think-webworker start --app-dir=/www/site --port=8989
+```
+
+### 2. 多目录（一个二进制托管多个项目）
+
+```bash
+./think-webworker start \
+  --app-dir=/www/tp8-site:8001 \
+  --app-dir=/www/tp6-site:8002
+```
+
+或使用配置文件 `webworker.env`（见下）。
+
+### 3. 配置文件（首次运行自动生成）
+
+```bash
+./think-webworker start      # 没有配置时自动生成 ./webworker.env 并提示编辑
+```
+
+`webworker.env` 示例：
+
+```dotenv
+WEBWORKER_MASTER_NAME=think-webworker
+WEBWORKER_HOST=0.0.0.0
+WEBWORKER_COUNT=1
+WEBWORKER_STATIC=false
+WEBWORKER_REQUEST_LIMIT=10000
+WEBWORKER_MAX_PACKAGE_SIZE=10485760
+
+# 多应用/多目录
+APP1_DIR=/www/tp8-site
+APP1_PORT=8001
+APP1_NAME=site8
+# APP1_COUNT=2
+# APP1_STATIC=true
+
+APP2_DIR=/www/tp6-site
+APP2_PORT=8002
+APP2_NAME=site6
+```
+
+也支持纯环境变量：
+
+```bash
+APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker start
+```
+
+### 4. 管理命令
+
+```bash
+./think-webworker start    [-d]          # 启动( -d 守护进程, 或 --daemon )
+./think-webworker stop                   # 停止
+./think-webworker restart  [-d]          # 重启
+./think-webworker reload   [-g]          # 平滑重载代码
+./think-webworker status                 # 查看状态
+./think-webworker connections            # 查看连接
+```
+
+> 注意：`stop/status/reload` 需要与 `start` **使用相同的配置**（相同的 `webworker.env`
+> 或相同的 `--app-dir`/`--name`），以便定位到同一 pid 文件。
+
+## 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--app-dir=PATH[:PORT]` | 项目目录（可重复，实现多目录）；`PATH:PORT` 可同时指定端口 |
+| `--config=FILE` | 指定配置文件（.env 或 .php） |
+| `--host` / `--port` | 监听地址/端口（单应用默认值） |
+| `--name` | 主进程名（决定 pid/log 文件名） |
+| `--count` | 每个应用的 worker 进程数 |
+| `--static` | 开启静态文件支持 |
+| `--request-limit` | 每个进程处理多少请求后重启（防内存增长） |
+| `--max-package-size` | 单请求最大字节 |
+| `--db-heart-interval` | 数据库连接心跳（秒，0 关闭） |
+| `--daemon` | 守护进程模式 |
+
+## 多应用模式（think-multi-app）
+
+项目自身安装并启用了 `topthink/think-multi-app` 即可，桥接层无需额外配置。
+访问方式与原生一致：`/admin/...`、`/api/...` 等。
+
+如需将某个 URL 入口文件映射到指定应用，可在 `webworker.env` 或
+`config/webworker.php` 中配置 `app_entrance_files`（详见原扩展文档）。
+
+## 实现要点（与原生 ThinkPHP 的兼容）
+
+- 桥接类继承目标项目的 `\think\Request` / `\think\App` 等，并在容器中重映射
+  `think\App/Config/Cookie/Event/Http/Middleware/Request`，从而在常驻进程下安全重置请求/容器状态。
+- **每个项目在自己的 worker 进程内加载 `vendor/autoload.php`**，因此一个二进制可同时
+  承载依赖不同版本 `think\*` 的多个项目（互不冲突）。
+- micro SAPI 下显式提供 `PATH_INFO`，保证路由识别。
+- phar **不做逐文件压缩**：多进程 fork 会触发压缩 phar 的 crc32 校验问题。
+
+## 已知限制
+
+- 产物面向 **Linux x86_64**；其它平台需替换对应的 `micro.sfx`。
+- 内嵌 PHP 固定为 8.2.18；如需额外扩展，请用 [static-php-cli](https://static-php.dev)
+  自行编译 `micro.sfx` 后放入 `build/micro.sfx`。
+- micro SAPI 进程退出码恒为 0（PHP micro 的已知行为），不影响服务运行。
+- 请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局以兼容现有业务代码（进程内顺序执行）。
+- 自定义请求类需继承 `ThinkWebworker\Bridge\Support\think\Request`。

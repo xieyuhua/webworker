@@ -12,7 +12,7 @@ namespace ThinkWebworker\Bridge\Support\think;
  * Cookie 管理类
  *
  * 接管 ThinkPHP 的 cookie 保存动作(原生 setcookie 在常驻进程下无意义),
- * cookie 的最终下发由 Workerman 响应(Support\workerman\Response)完成。
+ * cookie 的最终下发由 运行时响应完成。
  */
 class Cookie extends \think\Cookie
 {

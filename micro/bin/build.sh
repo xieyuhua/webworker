@@ -22,9 +22,9 @@ php -r 'exit(version_compare(PHP_VERSION, "8.0.0", ">=") ? 0 : 1);' || {
     exit 1
 }
 
-# 确保内置 Workerman 存在(源码已内置于 src/Workerman, 无需 vendor/composer)
-if [ ! -d "$MICRO_DIR/src/Workerman" ]; then
-    echo "[build] 错误: 缺少内置 Workerman 源码(src/Workerman)" >&2
+# 确保内置运行时存在(源码已内置于 src/Runtime, 无需 vendor/composer)
+if [ ! -d "$MICRO_DIR/src/Runtime" ]; then
+    echo "[build] 错误: 缺少内置运行时源码(src/Runtime)" >&2
     exit 1
 fi
 

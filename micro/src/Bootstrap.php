@@ -9,18 +9,18 @@ declare (strict_types = 1);
 namespace ThinkWebworker\Bridge;
 
 use ThinkWebworker\Bridge\Server\Webworker;
-use Workerman\Connection\TcpConnection;
-use Workerman\Worker;
+use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
+use ThinkWebworker\Bridge\Runtime\Worker;
 
 /**
  * 二进制启动器
  *
- * 职责:
- *  1. 注册内置类加载器(桥接类 + Workerman)
- *  2. 解析命令行, 定位 --app-dir 指定的外部 ThinkPHP 项目
- *  3. 加载目标项目自己的 vendor/autoload.php (不修改目标项目)
- *  4. 识别 ThinkPHP 版本(6.1 / 8)
- *  5. 合并配置并启动 Workerman
+ * 能力:
+ *  - 内置运行时(Runtime) 与 ThinkPHP 桥接层, 无需目标机 PHP 环境
+ *  - 按目录加载外部、未改动的 ThinkPHP 6.1 / 8 项目
+ *  - 支持多目录 / 多应用: 一个二进制托管多个项目, 各自监听独立端口
+ *  - 配置来源: 内置默认 < 环境变量 < 配置文件(webworker.env) < 命令行
+ *  - 首次无配置时自动生成 webworker.env 模板
  */
 class Bootstrap
 {
@@ -43,55 +43,94 @@ class Bootstrap
         // 解析命令行
         $parsed = static::parseArgv($argv);
         $cliOptions = $parsed['options'];
-        $passthrough = $parsed['passthrough'];
 
-        // 定位目标应用目录
-        $appDir = $cliOptions['app_dir'] ?? (getenv('WEBWORKER_APP_DIR') ?: '');
-        unset($cliOptions['app_dir']);
-        if ($appDir === '') {
-            static::fail('缺少应用目录, 请使用 --app-dir=/path 或环境变量 WEBWORKER_APP_DIR 指定 ThinkPHP 项目根目录。');
-        }
-        $appDir = realpath($appDir);
-        if ($appDir === false || !is_dir($appDir)) {
-            static::fail('应用目录不存在: ' . ($parsed['app_dir_raw'] ?? $appDir));
-        }
-        $appDir = rtrim($appDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-
-        // 加载目标项目自身的类加载器(不修改目标项目任何文件)
-        $autoloadFile = $appDir . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
-        if (!is_file($autoloadFile)) {
-            static::fail('未在项目中发现 vendor/autoload.php, 请先在该项目根目录执行 composer install: ' . $autoloadFile);
-        }
-        require $autoloadFile;
-
-        // 性能: 目标项目位于 phar 之外, 不会从 phar 读取其文件, 无需额外配置
-
-        if (!class_exists(\think\App::class)) {
-            static::fail('目标项目未安装 topthink/framework, 无法作为 ThinkPHP 项目启动。');
+        // 当前命令(缺省 start)
+        $command = 'start';
+        foreach ($parsed['passthrough'] as $arg) {
+            if (in_array($arg, static::$commands, true)) {
+                $command = $arg;
+                break;
+            }
         }
 
-        // 识别框架版本
-        $version = static::detectThinkVersion($appDir);
-        static::checkThinkVersion($version);
+        // 解析配置(多应用)
+        try {
+            $config = Config::load($cliOptions, $parsed['app_dirs']);
+        } catch (\Throwable $e) {
+            static::fail($e->getMessage());
+        }
+        $globals = $config['globals'];
+        $apps = $config['apps'];
 
-        // 解析配置
-        $options = Config::resolve($appDir, $cliOptions);
-
-        // 准备运行时目录
-        $runtimeDir = $appDir . 'runtime' . DIRECTORY_SEPARATOR . 'webworker' . DIRECTORY_SEPARATOR;
-        if (!is_dir($runtimeDir)) {
-            @mkdir($runtimeDir, 0755, true);
+        // 无任何应用目录: 仅在 start 时自动生成模板; 其它命令提示缺少配置
+        if (empty($apps)) {
+            if ($command === 'start') {
+                static::writeTemplate();
+            }
+            static::fail('未配置任何应用目录。请在 webworker.env 中设置 APP1_DIR, 或使用 --app-dir=/path 指定 ThinkPHP 项目根目录。');
         }
 
-        // 规范化 argv 交给 Workerman (Workerman 会自行扫描 start/stop/-d 等标记)
-        $argv = static::normalizeArgv($argv[0], $passthrough, $options);
+        // 校验每个目标项目目录并识别框架版本(不在此处加载目标的 vendor/autoload.php)
+        // 注: 不同项目可能依赖不同版本的 think\* 类, 若在主进程统一加载会发生类冲突。
+        //     因此各项目的 autoload 延迟到各自 fork 出的 worker 进程(onWorkerStart)中加载,
+        //     每个 worker 进程只承载一个项目, 互不影响。
+        foreach ($apps as &$app) {
+            $app['dir'] = static::resolveAppDir($app['dir']);
+            $app['think_version'] = static::detectThinkVersion($app['dir']);
+            static::checkThinkVersion($app['think_version'], $app['dir']);
+        }
+        unset($app);
 
-        // 设置 Workerman 运行参数
-        static::configureWorkerman($options, $runtimeDir);
+        // 规范化 argv 交给运行时 (命令 / -d / -g)
+        $workermanArgv = static::normalizeArgv($argv[0], $parsed['passthrough'], !empty($globals['daemonize']));
 
-        // 启动
-        $server = new Webworker($options, $appDir, $version);
-        $server->start($argv);
+        // 设置运行时全局参数
+        static::configureRuntime($globals, $apps);
+
+        // 为每个应用创建一个 Worker
+        $servers = [];
+        foreach ($apps as $app) {
+            $servers[] = new Webworker($app);
+        }
+
+        // 启动(所有 Worker 共享同一 master 进程)
+        $GLOBALS['argv'] = $workermanArgv;
+        $GLOBALS['argc'] = count($workermanArgv);
+        Worker::runAll();
+    }
+
+    /**
+     * 生成默认配置模板并退出
+     * @return void
+     */
+    protected static function writeTemplate(): void
+    {
+        $cwd = getcwd() ?: '.';
+        $file = $cwd . DIRECTORY_SEPARATOR . 'webworker.env';
+        if (!is_file($file)) {
+            @file_put_contents($file, Config::template());
+        }
+        $msg = "未检测到配置, 已生成配置模板: $file\n请编辑其中的 APP1_DIR 等项目路径后重新启动。\n";
+        if (PHP_SAPI === 'cli' && defined('STDERR')) {
+            fwrite(STDOUT, $msg);
+        } else {
+            echo $msg;
+        }
+        exit(0);
+    }
+
+    /**
+     * 校验应用目录
+     * @param string $dir
+     * @return string
+     */
+    protected static function resolveAppDir(string $dir): string
+    {
+        $real = realpath($dir);
+        if ($real === false || !is_dir($real)) {
+            static::fail('应用目录不存在: ' . $dir);
+        }
+        return rtrim($real, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
     }
 
     /**
@@ -100,25 +139,16 @@ class Bootstrap
      */
     protected static function registerAutoloader(): void
     {
-        // micro 根目录(在 phar 内时同样有效)
         $base = dirname(__DIR__);
-        // Workerman 源码直接内置在框架内: src/Workerman
-        $workermanDir = $base . '/src/Workerman';
 
-        // Workerman 官方自动加载器
-        if (is_file($workermanDir . '/Autoloader.php')) {
-            require_once $workermanDir . '/Autoloader.php';
-            \Workerman\Autoloader::setRootPath($workermanDir);
-        }
-
-        // 桥接类自动加载 (ThinkWebworker\Bridge\*)
+        // 框架内置运行时与桥接类统一自动加载 (ThinkWebworker\Bridge\*)
+        // 内置运行时命名空间: ThinkWebworker\Bridge\Runtime\*  (原 Workerman 已合并进来)
         spl_autoload_register(function (string $class) use ($base): void {
             $prefix = 'ThinkWebworker\\Bridge\\';
             if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
                 return;
             }
             $relative = substr($class, strlen($prefix));
-            // 注意: phar 内需用正斜杠统一路径
             $file = $base . '/src/' . str_replace('\\', '/', $relative) . '.php';
             if (is_file($file)) {
                 require $file;
@@ -129,97 +159,103 @@ class Bootstrap
     /**
      * 解析命令行
      * @param array $argv
-     * @return array ['options' => array, 'passthrough' => array, 'app_dir_raw' => string]
+     * @return array
      */
     protected static function parseArgv(array $argv): array
     {
         $options = [];
         $passthrough = [];
-        $appDirRaw = '';
+        $appDirs = [];
 
-        // 支持 --key=value 与 --key value 两种写法
         $valueKeys = [
-            'app-dir' => 'app_dir',
+            'config' => 'config',
             'host' => 'host',
             'port' => 'port',
-            'name' => 'name',
             'count' => 'count',
+            'name' => 'master_name',
             'request-limit' => 'request_limit',
             'max-package-size' => 'max_package_size',
             'db-heart-interval' => 'db_heart_interval',
             'stdout-file' => 'stdout_file',
             'pid-file' => 'pid_file',
             'log-file' => 'log_file',
+            'runtime-base' => 'runtime_base',
         ];
         $flagKeys = [
             'static' => 'static_support',
             'daemon' => 'daemonize',
         ];
+        $intKeys = ['port', 'count', 'request_limit', 'max_package_size', 'db_heart_interval'];
 
         $count = count($argv);
         for ($i = 1; $i < $count; $i++) {
             $arg = $argv[$i];
 
-            // 命令与 Workerman 原生参数直接透传
             if (in_array($arg, static::$commands, true) || $arg === '-d' || $arg === '-g') {
                 $passthrough[] = $arg;
                 continue;
             }
 
-            if (strncmp($arg, '--', 2) === 0) {
-                $name = substr($arg, 2);
-                $value = null;
-                $eq = strpos($name, '=');
-                if ($eq !== false) {
-                    $value = substr($name, $eq + 1);
-                    $name = substr($name, 0, $eq);
-                }
-
-                if (isset($valueKeys[$name])) {
-                    $key = $valueKeys[$name];
-                    if ($value === null && $i + 1 < $count && strncmp($argv[$i + 1], '-', 1) !== 0) {
-                        $value = $argv[++$i];
-                    }
-                    if ($key === 'app_dir') {
-                        $appDirRaw = (string) $value;
-                        $options[$key] = (string) $value;
-                    } elseif (in_array($key, ['port', 'count', 'request_limit', 'max_package_size', 'db_heart_interval'], true)) {
-                        $options[$key] = (int) $value;
-                    } else {
-                        $options[$key] = (string) $value;
-                    }
-                    continue;
-                }
-
-                if (isset($flagKeys[$name])) {
-                    $options[$flagKeys[$name]] = true;
-                    continue;
-                }
-
-                // 未知长选项: 忽略但透传, 交给 Workerman / 业务
+            if (strncmp($arg, '--', 2) !== 0) {
                 $passthrough[] = $arg;
                 continue;
             }
 
-            // 其它(位置参数)透传
+            $name = substr($arg, 2);
+            $value = null;
+            $eq = strpos($name, '=');
+            if ($eq !== false) {
+                $value = substr($name, $eq + 1);
+                $name = substr($name, 0, $eq);
+            }
+
+            // 多应用: --app-dir 可重复, 支持 --app-dir=/path 或 --app-dir=/path:port
+            if ($name === 'app-dir') {
+                if ($value === null && $i + 1 < $count && strncmp($argv[$i + 1], '-', 1) !== 0) {
+                    $value = $argv[++$i];
+                }
+                $value = (string) $value;
+                // 支持 dir:port 形式
+                $port = null;
+                if (preg_match('#^(.+):(\d+)$#', $value, $m) && strpos($m[1], '/') !== false) {
+                    $value = $m[1];
+                    $port = (int) $m[2];
+                }
+                $appDirs[] = $port === null ? ['dir' => $value] : ['dir' => $value, 'port' => $port];
+                continue;
+            }
+
+            if (isset($valueKeys[$name])) {
+                $key = $valueKeys[$name];
+                if ($value === null && $i + 1 < $count && strncmp($argv[$i + 1], '-', 1) !== 0) {
+                    $value = $argv[++$i];
+                }
+                $options[$key] = in_array($key, $intKeys, true) ? (int) $value : (string) $value;
+                continue;
+            }
+
+            if (isset($flagKeys[$name])) {
+                $options[$flagKeys[$name]] = true;
+                continue;
+            }
+
             $passthrough[] = $arg;
         }
 
         return [
             'options' => $options,
             'passthrough' => $passthrough,
-            'app_dir_raw' => $appDirRaw,
+            'app_dirs' => $appDirs,
         ];
     }
 
     /**
      * 识别 ThinkPHP 版本
      * @param string $appDir
-     * @return string 形如 8.1.2 / 6.1.3, 识别失败返回空字符串
+     * @return string
      */
     protected static function detectThinkVersion(string $appDir): string
     {
-        // 优先读取 Composer 运行时信息
         if (class_exists(\Composer\InstalledVersions::class)) {
             try {
                 if (\Composer\InstalledVersions::isInstalled('topthink/framework')) {
@@ -229,11 +265,21 @@ class Bootstrap
                     }
                 }
             } catch (\Throwable $e) {
-                // 忽略, 走兜底
+            }
+        }
+        // 兜底 1: vendor/composer/installed.json
+        $installedJson = $appDir . 'vendor' . DIRECTORY_SEPARATOR . 'composer' . DIRECTORY_SEPARATOR . 'installed.json';
+        if (is_file($installedJson)) {
+            $data = json_decode((string) file_get_contents($installedJson), true);
+            $packages = $data['packages'] ?? $data;
+            foreach ((array) $packages as $package) {
+                if (($package['name'] ?? '') === 'topthink/framework') {
+                    return ltrim((string) ($package['version'] ?? ''), 'vV');
+                }
             }
         }
 
-        // 兜底: 解析 composer.lock
+        // 兜底 2: composer.lock
         $lockFile = $appDir . 'composer.lock';
         if (is_file($lockFile)) {
             $data = json_decode((string) file_get_contents($lockFile), true);
@@ -244,45 +290,38 @@ class Bootstrap
                 }
             }
         }
-
         return '';
     }
 
     /**
      * 校验框架版本
      * @param string $version
+     * @param string $appDir
      * @return void
      */
-    protected static function checkThinkVersion(string $version): void
+    protected static function checkThinkVersion(string $version, string $appDir): void
     {
-        if ($version === '') {
-            static::warn('无法识别 ThinkPHP 版本, 继续尝试启动(假定 6.1+ 或 8.x)。');
-            return;
-        }
-        if (!preg_match('/^(\d+)\.(\d+)/', $version, $m)) {
+        if ($version === '' || !preg_match('/^(\d+)\.(\d+)/', $version, $m)) {
+            static::warn('无法识别 ThinkPHP 版本(' . $appDir . '), 继续尝试启动(假定 6.1+ 或 8.x)。');
             return;
         }
         $major = (int) $m[1];
         $minor = (int) $m[2];
-        if ($major === 8) {
+        if ($major === 8 || ($major === 6 && $minor >= 1)) {
             return;
         }
-        if ($major === 6 && $minor >= 1) {
-            return;
-        }
-        static::warn('当前 ThinkPHP 版本为 ' . $version . ', 桥接层针对 6.1+ 与 8.x 设计, 可能存在兼容性问题。');
+        static::warn('ThinkPHP 版本 ' . $version . '(' . $appDir . ') 非 6.1+/8.x, 可能存在兼容性问题。');
     }
 
     /**
-     * 规范化 argv 供 Workerman 使用
-     * @param string $bin 二进制路径
-     * @param array  $passthrough 透传参数
-     * @param array  $options 配置
+     * 规范化 argv 供运行时使用
+     * @param string $bin
+     * @param array  $passthrough
+     * @param bool   $daemon
      * @return array
      */
-    protected static function normalizeArgv(string $bin, array $passthrough, array $options): array
+    protected static function normalizeArgv(string $bin, array $passthrough, bool $daemon): array
     {
-        // 确保存在命令, 缺省 start
         $hasCommand = false;
         foreach ($passthrough as $arg) {
             if (in_array($arg, static::$commands, true)) {
@@ -290,54 +329,47 @@ class Bootstrap
                 break;
             }
         }
-
-        // 配置项 daemonize 或 --daemon 需要 -d
-        $daemon = !empty($options['daemonize']);
         if ($daemon && !in_array('-d', $passthrough, true)) {
             $passthrough[] = '-d';
         }
-
         if (!$hasCommand) {
             array_unshift($passthrough, 'start');
         }
-
         return array_merge([$bin], $passthrough);
     }
 
     /**
-     * 设置 Workerman 运行参数
-     * @param array  $options
-     * @param string $runtimeDir
+     * 设置运行时参数
+     * @param array $globals
+     * @param array $apps
      * @return void
      */
-    protected static function configureWorkerman(array $options, string $runtimeDir): void
+    protected static function configureRuntime(array $globals, array $apps): void
     {
-        // pid 文件
-        $pidFile = $options['pid_file'] ?: $runtimeDir . $options['name'] . '.pid';
-        $pidDir = dirname($pidFile);
-        if (!is_dir($pidDir)) {
-            @mkdir($pidDir, 0755, true);
+        // 运行时基准目录: 默认在第一个应用的 runtime/webworker
+        $baseDir = $globals['runtime_base'] ?? '';
+        if ($baseDir === '') {
+            $baseDir = $apps[0]['dir'] . 'runtime' . DIRECTORY_SEPARATOR . 'webworker' . DIRECTORY_SEPARATOR;
+        }
+        if (!is_dir($baseDir)) {
+            @mkdir($baseDir, 0755, true);
+        }
+
+        // pid / log / stdout
+        $pidFile = $globals['pid_file'] ?: $baseDir . $globals['master_name'] . '.pid';
+        $logFile = $globals['log_file'] ?: $baseDir . $globals['master_name'] . '.log';
+        $stdoutFile = $globals['stdout_file'] ?: $baseDir . $globals['master_name'] . '.stdout.log';
+        foreach ([$pidFile, $logFile, $stdoutFile] as $f) {
+            $d = dirname($f);
+            if (!is_dir($d)) {
+                @mkdir($d, 0755, true);
+            }
         }
         Worker::$pidFile = $pidFile;
-
-        // 日志文件
-        $logFile = $options['log_file'] ?: $runtimeDir . $options['name'] . '.log';
-        $logDir = dirname($logFile);
-        if (!is_dir($logDir)) {
-            @mkdir($logDir, 0755, true);
-        }
         Worker::$logFile = $logFile;
-
-        // 守护进程内容输出文件
-        $stdoutFile = $options['stdout_file'] ?: $runtimeDir . $options['name'] . '.stdout.log';
-        $stdoutDir = dirname($stdoutFile);
-        if (!is_dir($stdoutDir)) {
-            @mkdir($stdoutDir, 0755, true);
-        }
         Worker::$stdoutFile = $stdoutFile;
 
-        // 守护进程
-        if (!empty($options['daemonize'])) {
+        if (!empty($globals['daemonize'])) {
             Worker::$daemonize = true;
         }
 
@@ -353,8 +385,7 @@ class Bootstrap
             }
         };
 
-        // 包大小限制
-        TcpConnection::$defaultMaxPackageSize = (int) $options['max_package_size'];
+        TcpConnection::$defaultMaxPackageSize = (int) $globals['max_package_size'];
     }
 
     /**
@@ -364,10 +395,11 @@ class Bootstrap
      */
     protected static function fail(string $message): void
     {
-        if (PHP_SAPI === 'cli') {
-            fwrite(STDERR, '[think-webworker] ' . $message . PHP_EOL);
+        $line = '[think-webworker] ' . $message . PHP_EOL;
+        if (PHP_SAPI === 'cli' && defined('STDERR')) {
+            fwrite(STDERR, $line);
         } else {
-            echo '[think-webworker] ' . $message . PHP_EOL;
+            echo $line;
         }
         exit(1);
     }

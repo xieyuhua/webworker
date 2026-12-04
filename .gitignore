@@ -3,3 +3,11 @@ composer.lock
 /.vscode
 /.idea
 /vendor
+
+# micro 单文件二进制运行时构建产物
+/micro/build
+/micro/dist
+/micro/vendor
+# 临时测试目录
+/.microtmp
+/.probe

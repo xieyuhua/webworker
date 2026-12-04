@@ -40,12 +40,21 @@ class SessionInit
      */
     public function handle($request, Closure $next)
     {
-        // 获取 SessionId
-        $sessionId = $request->sessionId();
+        // 兼容 var_session_id(通过参数传递 sessionId, 用于跨域 flash 上传等场景)
+        $varSessionId = $this->app->config->get('session.var_session_id');
+        $sessionId = '';
+        if ($varSessionId && $request->request($varSessionId)) {
+            $sessionId = (string) $request->request($varSessionId);
+        } elseif ($request->cookie($this->session->getName())) {
+            $sessionId = (string) $request->cookie($this->session->getName());
+        } elseif (method_exists($request, 'sessionId')) {
+            // 兜底(保持与原扩展一致)
+            $sessionId = (string) $request->sessionId();
+        }
         // 获取 Session 的 cookie 名称
         $cookieName = $this->session->getName();
 
-        if ($sessionId) {
+        if ($sessionId !== '') {
             $this->session->setId($sessionId);
         }
 

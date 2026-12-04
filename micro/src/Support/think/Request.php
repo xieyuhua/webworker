@@ -9,11 +9,11 @@ declare (strict_types = 1);
 namespace ThinkWebworker\Bridge\Support\think;
 
 use think\App;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request as WorkerRequest;
+use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
+use ThinkWebworker\Bridge\Runtime\Protocols\Http\Request as WorkerRequest;
 
 /**
- * 请求管理类(从 Workerman 请求水合 ThinkPHP 请求)
+ * 请求管理类(从运行时请求水合 ThinkPHP 请求)
  */
 class Request extends \think\Request
 {
@@ -22,6 +22,12 @@ class Request extends \think\Request
      * @var WorkerRequest
      */
     protected $workerRequest;
+
+    /**
+     * 当前应用实例
+     * @var App
+     */
+    protected $appInstance;
 
     /**
      * 初始化请求数据
@@ -61,6 +67,8 @@ class Request extends \think\Request
         $this->file = $_FILES = $workerRequest->file();
         // 当前 worker 请求对象
         $this->workerRequest = $workerRequest;
+        // 当前容器中的应用实例(供 sessionId 读取 session 名称)
+        $this->appInstance = $app;
     }
 
     /**
@@ -70,11 +78,18 @@ class Request extends \think\Request
      */
     public function sessionId()
     {
-        if (is_null($this->workerRequest)) {
+        // 直接读取 ThinkPHP 自身的 session cookie。
+        // 不使用运行时 Request::sessionId(), 因为它会额外生成并下发一个自带 session cookie,
+        // 造成与 ThinkPHP 的 session cookie 重复。
+        if (is_null($this->appInstance)) {
             return '';
         }
-        $sid = $this->workerRequest->sessionId();
-        return $sid === false ? '' : $sid;
+        try {
+            $name = $this->appInstance->session->getName();
+        } catch (\Throwable $e) {
+            return '';
+        }
+        return (string) $this->cookie($name, '');
     }
 
     /**
@@ -107,6 +122,7 @@ class Request extends \think\Request
         $this->filter = null;
         $this->secureKey = null;
         $this->mergeParam = false;
+        $this->appInstance = null;
     }
 
     /**

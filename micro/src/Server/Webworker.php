@@ -9,13 +9,12 @@ declare (strict_types = 1);
 namespace ThinkWebworker\Bridge\Server;
 
 use think\exception\Handle;
-use think\exception\HttpException;
 use ThinkWebworker\Bridge\Support\think\App;
-use ThinkWebworker\Bridge\Support\workerman\Response;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
-use Workerman\Timer;
-use Workerman\Worker;
+use ThinkWebworker\Bridge\Support\http\Response;
+use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
+use ThinkWebworker\Bridge\Runtime\Protocols\Http\Request;
+use ThinkWebworker\Bridge\Runtime\Timer;
+use ThinkWebworker\Bridge\Runtime\Worker;
 use Throwable;
 
 /**
@@ -24,7 +23,7 @@ use Throwable;
 class Webworker
 {
     /**
-     * 配置参数
+     * 单个应用的配置参数(含 dir / think_version / app_entrance_files 等)
      * @var array
      */
     protected $options = [];
@@ -34,12 +33,6 @@ class Webworker
      * @var string
      */
     protected $appDir;
-
-    /**
-     * 目标框架版本
-     * @var string
-     */
-    protected $thinkVersion;
 
     /**
      * Worker 实例
@@ -56,15 +49,12 @@ class Webworker
     /**
      * 架构函数
      * @access public
-     * @param array  $options
-     * @param string $appDir
-     * @param string $thinkVersion
+     * @param array $options 单个应用配置
      */
-    public function __construct(array $options, string $appDir, string $thinkVersion = '')
+    public function __construct(array $options)
     {
-        $this->options      = $options;
-        $this->appDir       = $appDir;
-        $this->thinkVersion = $thinkVersion;
+        $this->options = $options;
+        $this->appDir  = $options['dir'];
         $this->init();
     }
 
@@ -75,11 +65,6 @@ class Webworker
      */
     protected function init(): void
     {
-        // 进程名称
-        if (empty($this->options['name'])) {
-            $this->options['name'] = 'think-webworker';
-        }
-
         // 实例化 Worker
         $this->worker = new Worker('http://' . $this->options['host'] . ':' . $this->options['port']);
         // 进程名称
@@ -100,6 +85,15 @@ class Webworker
      */
     public function onWorkerStart(Worker $worker): void
     {
+        // 加载目标项目自身的类加载器
+        // 关键: 放在 worker 进程内加载, 保证每个进程只承载一个项目的 think\* 类,
+        // 从而支持一个二进制同时托管不同版本(如 TP6 与 TP8)的多个项目。
+        $autoloadFile = $this->appDir . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
+        if (!is_file($autoloadFile)) {
+            throw new \RuntimeException('未在项目中发现 vendor/autoload.php: ' . $autoloadFile);
+        }
+        require_once $autoloadFile;
+
         // 实例化 Web 应用容器并初始化
         $this->app = new App($this->appDir);
         $this->app->initialize();
@@ -130,8 +124,9 @@ class Webworker
      */
     public function onMessage(TcpConnection $connection, Request $request): void
     {
-        // 静态文件支持
+        // 静态文件支持(命中也计入 request_limit)
         if (!empty($this->options['static_support']) && $this->serveStatic($connection, $request)) {
+            $this->afterRequest();
             return;
         }
 
@@ -176,7 +171,7 @@ class Webworker
             }
             // 响应并关闭连接
             $connection->close($workerResponse);
-        } catch (HttpException | \Exception | \Throwable $e) {
+        } catch (\Throwable $e) {
             $this->handleException($connection, $e);
         }
 
@@ -272,10 +267,10 @@ class Webworker
             return false;
         }
 
-        // if-modified-since
+        // if-modified-since(HTTP 日期必须是 GMT, 用 gmdate 生成)
         $ifModifiedSince = $request->header('if-modified-since');
         if (!empty($ifModifiedSince)) {
-            $modifiedTime = date('D, d M Y H:i:s', filemtime($file)) . ' ' . date_default_timezone_get();
+            $modifiedTime = gmdate('D, d M Y H:i:s', filemtime($file)) . ' GMT';
             if ($modifiedTime === $ifModifiedSince) {
                 $connection->send(new Response(304));
                 return true;
@@ -285,19 +280,6 @@ class Webworker
         $response = (new Response(200, ['Server' => $this->worker->name]))->withFile($file);
         $connection->send($response);
         return true;
-    }
-
-    /**
-     * 启动
-     * @access public
-     * @param array $argv
-     * @return void
-     */
-    public function start(array $argv): void
-    {
-        $GLOBALS['argv'] = $argv;
-        $GLOBALS['argc'] = count($argv);
-        Worker::runAll();
     }
 
     /**

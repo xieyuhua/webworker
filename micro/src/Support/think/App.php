@@ -8,8 +8,8 @@ declare (strict_types = 1);
 
 namespace ThinkWebworker\Bridge\Support\think;
 
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request as WorkerRequest;
+use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
+use ThinkWebworker\Bridge\Runtime\Protocols\Http\Request as WorkerRequest;
 
 /**
  * 应用容器(继承目标项目 \think\App, 将核心组件重映射到桥接实现)
@@ -81,25 +81,26 @@ class App extends \think\App
      */
     protected function initContainer()
     {
-        // 首次运行: 记录默认绑定
+        // 首次运行(初始化后第一个请求): 记录默认绑定, 并继续正常初始化,
+        // 不能直接 return, 否则第一个请求不会触发各实例的 initDefaultData, 导致基线被污染。
         if (is_null($this->defaultBind)) {
             $this->defaultBind = $this->bind;
-            return $this;
-        }
-        // 恢复默认绑定
-        $this->bind = $this->defaultBind;
-        // 获取全部绑定的最终类名(仅字符串映射, bind 中可能存在闭包值)
-        $aliases = array_flip(array_filter($this->bind, 'is_string'));
-        // 移除不在默认绑定中的实例
-        foreach ($this->instances as $name => $instance) {
-            if (!isset($aliases[$name])) {
-                $this->delete($name);
+        } else {
+            // 后续请求: 恢复默认绑定
+            $this->bind = $this->defaultBind;
+            // 获取全部绑定的最终类名(仅字符串映射, bind 中可能存在闭包值)
+            $aliases = array_flip(array_filter($this->bind, 'is_string'));
+            // 移除不在默认绑定中的实例
+            foreach ($this->instances as $name => $instance) {
+                if (!isset($aliases[$name])) {
+                    $this->delete($name);
+                }
             }
+            // 重置路由与 cookie 实例
+            $this->delete('route');
+            $this->delete('cookie');
         }
-        // 重置路由与 cookie 实例
-        $this->delete('route');
-        $this->delete('cookie');
-        // 重新初始化实例
+        // 初始化/重置实例(首次用于建立基线, 之后用于回滚)
         return $this->initInstances();
     }
 
