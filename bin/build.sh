@@ -3,7 +3,7 @@
 # | ThinkPHP Webworker Micro Runtime — build wrapper
 # +----------------------------------------------------------------------
 # | 在 Linux / WSL / macOS 上运行, 产物为 Linux x86_64 单文件二进制。
-# | 用法: bash micro/bin/build.sh
+# | 用法: bash bin/build.sh
 # +----------------------------------------------------------------------
 set -euo pipefail
 

@@ -1,6 +1,6 @@
 # think-webworker-micro 性能与功能测试报告
 
-> 本报告由 `micro/bench/` 下的脚本实测生成,可复现。结论针对"常驻进程单文件运行时 vs 传统 PHP-FPM 每请求引导"这一核心差异。
+> 本报告由 `bench/` 下的脚本实测生成,可复现。结论针对"常驻进程单文件运行时 vs 传统 PHP-FPM 每请求引导"这一核心差异。
 
 ## 1. 测试环境
 
@@ -12,15 +12,15 @@
 | 运行时 PHP | 8.3.32(micro SAPI,内嵌于单文件二进制) |
 | 对照 PHP | 8.3.32(静态 CLI,与运行时同源构建) |
 | 框架 | ThinkPHP 8(零业务测试路由,直接返回 `"OK"`) |
-| 压测工具 | `micro/bench/loadgen.py`(多线程 + keep-alive) |
-| 二进制 | `micro/dist/think-webworker`,约 12.3 MB |
+| 压测工具 | `bench/loadgen.py`(多线程 + keep-alive) |
+| 二进制 | `dist/think-webworker`,约 12.3 MB |
 
 **公平性说明**
 - 两组运行在**同一台机器、同一份 TP8 项目、同一条零业务路由**上,唯一差异是执行模型:常驻进程 vs 每请求引导。
 - FPM 对照组用"每请求 fork 一个 PHP 进程并引导 TP 全栈"来模拟 php-fpm 的核心成本(拿不到 cgi 二进制;真实 fpm 会因 fastcgi 复用略高,但量级结论不变)。
 - 表的数值为一次运行的代表值;本机 Python 压测器在高并发下会成为瓶颈之一,运行时真实峰值更高。
 
-## 2. 功能自测(`micro/bench/smoke_test.sh`)
+## 2. 功能自测(`bench/smoke_test.sh`)
 
 | 用例 | 结果 |
 | --- | --- |
@@ -82,19 +82,19 @@
 
 ```bash
 # 1) 准备零业务 TP8 测试项目(borrow 任一已 composer install 的 TP8 项目)
-TP_SRC=/path/to/tp8-project bash micro/bench/setup_fixture.sh /tmp/tw_bench_app
+TP_SRC=/path/to/tp8-project bash bench/setup_fixture.sh /tmp/tw_bench_app
 
 # 2) 功能自测
-BIN=./micro/dist/think-webworker TP8=/tmp/tw_bench_app \
-  bash micro/bench/smoke_test.sh
+BIN=./dist/think-webworker TP8=/tmp/tw_bench_app \
+  bash bench/smoke_test.sh
 
 # 3) 性能压测(常驻 + fpm 等效)
 #    PHP 建议用与运行时同源的静态 php CLI: https://dl.static-php.dev/
 TP_SRC=/path/to/tp8-project PHP=/tmp/php \
-  bash micro/bench/run_all.sh
+  bash bench/run_all.sh
 ```
 
-脚本均在 `micro/bench/`:`setup_fixture.sh`、`loadgen.py`、`bench_runtime.sh`、`bench_fpm.sh`、`fpm_sim.py`、`smoke_test.sh`、`run_all.sh`。
+脚本均在 `bench/`:`setup_fixture.sh`、`loadgen.py`、`bench_runtime.sh`、`bench_fpm.sh`、`fpm_sim.py`、`smoke_test.sh`、`run_all.sh`。
 
 ---
 

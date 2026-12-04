@@ -45,21 +45,21 @@
 cat > /tmp/chk.php <<'PHP'
 <?php echo "swoole=", extension_loaded('swoole') ? '1' : '0', "\n";
 PHP
-cat micro/build/micro.sfx /tmp/chk.php > /tmp/chk.bin && chmod +x /tmp/chk.bin && /tmp/chk.bin
+cat build/micro.sfx /tmp/chk.php > /tmp/chk.bin && chmod +x /tmp/chk.bin && /tmp/chk.bin
 ```
 
-若输出 `swoole=0`，需用 [static-php-cli](https://static-php.dev)（`spc`）自行编译**含 swoole 的 micro.sfx**，替换 `micro/build/micro.sfx` 后重新打包。
+若输出 `swoole=0`，需用 [static-php-cli](https://static-php.dev)（`spc`）自行编译**含 swoole 的 micro.sfx**，替换 `build/micro.sfx` 后重新打包。
 
 **一键脚本（推荐，在 Linux x86_64 构建机上）：**
 
 ```bash
 # 默认 PHP 8.3 + swoole(spc 自动拉取兼容的 Swoole 5.x)，并自动重新打包二进制
-bash micro/bin/build-swoole.sh
+bash bin/build-swoole.sh
 
 # 自定义扩展/版本
-PHP_VER=8.3 EXTS="$EXTS,swoole" bash micro/bin/build-swoole.sh
+PHP_VER=8.3 EXTS="$EXTS,swoole" bash bin/build-swoole.sh
 # 只生成 micro.sfx、不重打包
-SKIP_REBUILD=1 bash micro/bin/build-swoole.sh
+SKIP_REBUILD=1 bash bin/build-swoole.sh
 ```
 
 脚本会自动：下载 spc → 编译含 swoole 的 micro.sfx → 校验 `swoole=1` →（可选）调用 `build.php` 重打包。
@@ -69,8 +69,8 @@ SKIP_REBUILD=1 bash micro/bin/build-swoole.sh
 ```bash
 spc build "bcmath,ctype,curl,dom,fileinfo,filter,gd,mbstring,mysqlnd,pdo_mysql,pdo_sqlite,redis,session,sockets,sqlite3,tokenizer,xml,zip,swoole" \
     --build-micro --with-libs=libcares
-# 产物通常在 buildroot/bin/micro.sfx，复制到 micro/build/micro.sfx 后：
-php -d phar.readonly=0 micro/bin/build.php
+# 产物通常在 buildroot/bin/micro.sfx，复制到 build/micro.sfx 后：
+php -d phar.readonly=0 bin/build.php
 ```
 
 > spc 会按目标 PHP 版本自动拉取兼容的 swoole 源码（8.3 对应 Swoole 5.x）。

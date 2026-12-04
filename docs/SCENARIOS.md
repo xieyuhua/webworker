@@ -80,7 +80,7 @@ think-webworker-micro 是 **常驻内存 + 单文件二进制** 运行时。相�
 1. **worker 数**一般设为 **CPU 核数**(CPU 密集最优);IO 阻塞型可适当多开,但治本仍是异步化。
 2. 代码里**避免阻塞式长调用、避免 `exit/die`**;请求间状态隔离(本运行时已自动重置容器 / 请求)。
 3. 用 `request_limit` 定期重启 worker,防止内存缓慢增长。
-4. **用真实接口先压测**(见 [`BENCHMARK.md`](BENCHMARK.md) 与 `micro/bench/`),再决定是否迁移。
+4. **用真实接口先压测**(见 [`BENCHMARK.md`](BENCHMARK.md) 与 `bench/`),再决定是否迁移。
 
 ---
 

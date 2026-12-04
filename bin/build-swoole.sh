@@ -3,12 +3,12 @@
 # | 构建「含 swoole 扩展」的 micro.sfx，然后打包成本项目二进制
 # +----------------------------------------------------------------------
 # | 在 Linux x86_64 构建机上运行(需 gcc/make/autoconf/pkg-config 等, spc 会提示)。
-# | 产物: micro/build/micro.sfx(含 swoole) + micro/dist/think-webworker
+# | 产物: build/micro.sfx(含 swoole) + dist/think-webworker
 # |
 # | 用法:
-# |   bash micro/bin/build-swoole.sh                # 默认 PHP 8.3 + swoole(自动匹配 5.x)
-# |   PHP_VER=8.3 EXTS="...,swoole" bash micro/bin/build-swoole.sh
-# |   SKIP_REBUILD=1 bash micro/bin/build-swoole.sh # 只生成 micro.sfx, 不重打包二进制
+# |   bash bin/build-swoole.sh                # 默认 PHP 8.3 + swoole(自动匹配 5.x)
+# |   PHP_VER=8.3 EXTS="...,swoole" bash bin/build-swoole.sh
+# |   SKIP_REBUILD=1 bash bin/build-swoole.sh # 只生成 micro.sfx, 不重打包二进制
 # +----------------------------------------------------------------------
 set -euo pipefail
 
@@ -86,13 +86,13 @@ rm -f "$CHK" "$CHK.bin"
 
 # 5. 重新打包二进制(除非 SKIP_REBUILD=1)
 if [ "${SKIP_REBUILD:-0}" = "1" ]; then
-    log "SKIP_REBUILD=1, 跳过二进制打包。稍后可执行: php -d phar.readonly=0 micro/bin/build.php"
+    log "SKIP_REBUILD=1, 跳过二进制打包。稍后可执行: php -d phar.readonly=0 bin/build.php"
 else
     if command -v php >/dev/null 2>&1; then
         log "重新打包二进制..."
         php -d phar.readonly=0 "$SCRIPT_DIR/build.php"
-        log "完成: micro/dist/think-webworker(含 swoole)。启动时用 --event-loop=swoole 启用。"
+        log "完成: dist/think-webworker(含 swoole)。启动时用 --event-loop=swoole 启用。"
     else
-        log "未找到 php, 跳过打包。请在本机执行: php -d phar.readonly=0 micro/bin/build.php"
+        log "未找到 php, 跳过打包。请在本机执行: php -d phar.readonly=0 bin/build.php"
     fi
 fi

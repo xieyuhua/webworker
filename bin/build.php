@@ -2,10 +2,10 @@
 // +----------------------------------------------------------------------
 // | ThinkPHP Webworker Micro Runtime — build script
 // +----------------------------------------------------------------------
-// | 将 micro/src + micro/vendor/workerman 打包为 app.phar,
-// | 再与 micro.sfx 拼接为单文件二进制 micro/dist/think-webworker
+// | 将 src + vendor/workerman 打包为 app.phar,
+// | 再与 micro.sfx 拼接为单文件二进制 dist/think-webworker
 // |
-// | 用法: php micro/bin/build.php
+// | 用法: php bin/build.php
 // | 说明: 可在任意平台运行(PHP>=8.0), 产物为 Linux x86_64 可执行文件。
 // +----------------------------------------------------------------------
 declare (strict_types = 1);
@@ -14,7 +14,7 @@ declare (strict_types = 1);
 if (ini_get('phar.readonly') && getenv('WW_BUILD_REEXEC') !== '1') {
     $binary = PHP_BINARY;
     if ($binary === '') {
-        fwrite(STDERR, "phar.readonly=1 且无法重新执行, 请使用: php -d phar.readonly=0 micro/bin/build.php\n");
+        fwrite(STDERR, "phar.readonly=1 且无法重新执行, 请使用: php -d phar.readonly=0 bin/build.php\n");
         exit(1);
     }
     $cmd                    = escapeshellarg($binary) . ' -d phar.readonly=0 ' . escapeshellarg(__FILE__);
@@ -24,7 +24,7 @@ if (ini_get('phar.readonly') && getenv('WW_BUILD_REEXEC') !== '1') {
     exit(is_resource($proc) ? proc_close($proc) : 1);
 }
 
-$root     = dirname(__DIR__); // micro/
+$root     = dirname(__DIR__); // 仓库根目录
 $srcDir   = $root . DIRECTORY_SEPARATOR . 'src';
 $buildDir = $root . DIRECTORY_SEPARATOR . 'build';
 $distDir  = $root . DIRECTORY_SEPARATOR . 'dist';

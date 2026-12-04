@@ -21,7 +21,7 @@
 ## 目录结构
 
 ```
-micro/
+
 ├── src/
 │   ├── Bootstrap.php              # 启动器: argv / 配置 / 多应用 / Worker 编排
 │   ├── Config.php                 # 配置解析(默认/环境变量/文件/命令行)
@@ -31,8 +31,11 @@ micro/
 │   └── Runtime/                   # 内置异步引擎(原 Workerman 4.1 合并而来)
 ├── bin/
 │   ├── build.php                  # 构建: 打包 phar + 拼接 micro.sfx
-│   └── build.sh                   # 构建封装
-├── build/micro.sfx                # (构建时自动下载) PHP 8.2 micro 运行时
+│   ├── build.sh                   # 构建封装
+│   └── build-swoole.sh            # 构建含 swoole 的 micro.sfx
+├── bench/                         # 压测 / 自测脚本
+├── docs/                          # 文档(基准 / 场景 / 事件循环)
+├── build/micro.sfx                # (构建时自动下载) PHP 8.3 micro 运行时
 └── dist/                          # 构建产物
     ├── app.phar
     └── think-webworker            # 单文件二进制
@@ -43,14 +46,14 @@ micro/
 在 Linux / WSL / macOS 中执行（会用到 `php` >= 8.0 仅用于打包，产物为 Linux x86_64 可执行文件）：
 
 ```bash
-bash micro/bin/build.sh
+bash bin/build.sh
 # 或
-php -d phar.readonly=0 micro/bin/build.php
+php -d phar.readonly=0 bin/build.php
 ```
 
-构建脚本会自动下载 `php-8.2.18-micro-linux-x86_64`（内置
+构建脚本会自动下载 `php-8.3.32-micro-linux-x86_64`（内置
 `pcntl,posix,sockets,openssl,mbstring,fileinfo,PDO,pdo_mysql,mysqlnd,redis,tokenizer,xml,zip` 等扩展），
-打包 `src/` 为 phar 并拼接为 `micro/dist/think-webworker`。
+打包 `src/` 为 phar 并拼接为 `dist/think-webworker`。
 
 产物复制到目标服务器即可运行，无需安装 PHP。
 
@@ -189,7 +192,7 @@ GET /bench  wall_us≈347  cpu_us≈347  user_us≈224  sys_us≈123
 ## 已知限制
 
 - 产物面向 **Linux x86_64**；其它平台需替换对应的 `micro.sfx`。
-- 内嵌 PHP 版本由 `micro/build/micro.sfx` 决定（当前 PHP 8.3）；如需额外扩展，请用
+- 内嵌 PHP 版本由 `build/micro.sfx` 决定（当前 PHP 8.3）；如需额外扩展，请用
   [static-php-cli](https://static-php.dev) 自行编译 `micro.sfx` 后放入 `build/micro.sfx`。
 - micro SAPI 进程退出码恒为 0（PHP micro 的已知行为），不影响服务运行。
 - 请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局以兼容现有业务代码（进程内顺序执行）。
