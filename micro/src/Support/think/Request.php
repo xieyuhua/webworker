@@ -47,7 +47,24 @@ class Request extends \think\Request
         // 请求头
         $this->header = array_change_key_case($workerRequest->header());
         // SERVER 参数
-        $this->server = $_SERVER = array_merge($_SERVER, $this->parseServer($app, $connection, $workerRequest));
+        // 用干净的基础 SERVER(而非不断叠加历史 $_SERVER)在每请求重建,
+        // 避免数组随请求数不断变大、减少合并与内存开销。
+        static $serverBase = null;
+        if ($serverBase === null) {
+            $serverBase = $_SERVER;
+            // 去掉上次请求遗留的、由本运行时注入的键, 防止跨请求累积
+            foreach ([
+                'SERVER_PROTOCOL', 'SERVER_SOFTWARE', 'SERVER_NAME', 'HTTP_HOST', 'HTTP_USER_AGENT',
+                'HTTP_ACCEPT', 'HTTP_ACCEPT_LANGUAGE', 'HTTP_ACCEPT_ENCODING', 'HTTP_CONNECTION',
+                'HTTP_ORIGIN', 'HTTP_COOKIE', 'HTTP_REFERER', 'CONTENT_TYPE', 'CONTENT_LENGTH',
+                'REMOTE_ADDR', 'REMOTE_PORT', 'REQUEST_TIME', 'QUERY_STRING', 'REQUEST_METHOD',
+                'REQUEST_URI', 'DOCUMENT_ROOT', 'DOCUMENT_URI', 'PHP_SELF', 'SCRIPT_NAME',
+                'SCRIPT_FILENAME', 'PATH_INFO',
+            ] as $k) {
+                unset($serverBase[$k]);
+            }
+        }
+        $this->server = $_SERVER = $this->parseServer($app, $connection, $workerRequest) + $serverBase;
         // 环境变量
         $this->env = $app->env;
         // GET 参数

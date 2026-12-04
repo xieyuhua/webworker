@@ -95,6 +95,10 @@ class Webworker
         $this->worker->name = $this->options['name'];
         // 进程数量
         $this->worker->count = (int) $this->options['count'];
+        // SO_REUSEPORT: 每个进程独立监听，由内核分发连接
+        if (!empty($this->options['reuse_port'])) {
+            $this->worker->reusePort = true;
+        }
         // 启动回调
         $this->worker->onWorkerStart = [$this, 'onWorkerStart'];
         // 接收消息回调

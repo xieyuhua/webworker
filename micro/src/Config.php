@@ -32,6 +32,8 @@ class Config
         'app_entrance_files', 'runtime_dir',
         // 调试/剖析项(各应用可单独开启)
         'show_deprecations', 'profile', 'profile_every',
+        // 网络层选项
+        'reuse_port',
     ];
 
     /**
@@ -61,6 +63,8 @@ class Config
             'profile' => false,
             // 每多少个请求采样一次(默认 1)
             'profile_every' => 1,
+            // 是否使用 SO_REUSEPORT(每个 worker 进程独立监听, 由内核分发连接, 一般可提升多核吞吐)
+            'reuse_port' => false,
         ];
     }
 
@@ -178,6 +182,7 @@ ENV;
             'WEBWORKER_SHOW_DEPRECATIONS' => ['show_deprecations', 'bool'],
             'WEBWORKER_PROFILE' => ['profile', 'bool'],
             'WEBWORKER_PROFILE_EVERY' => ['profile_every', 'int'],
+            'WEBWORKER_REUSE_PORT' => ['reuse_port', 'bool'],
         ];
         foreach ($globalMap as $envKey => [$key, $type]) {
             if (isset($map[$envKey]) && $map[$envKey] !== '') {
@@ -372,6 +377,7 @@ ENV;
             $norm['show_deprecations'] = (bool) ($norm['show_deprecations'] ?? false);
             $norm['profile'] = (bool) ($norm['profile'] ?? false);
             $norm['profile_every'] = max(1, (int) ($norm['profile_every'] ?? 1));
+            $norm['reuse_port'] = (bool) ($norm['reuse_port'] ?? false);
             // 运行时基准目录(用于剖析/status 日志落盘)
             $norm['runtime_base'] = $globals['runtime_base'] ?? '';
             if (!is_array($norm['app_entrance_files'])) {

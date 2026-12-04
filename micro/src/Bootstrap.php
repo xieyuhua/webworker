@@ -191,6 +191,7 @@ class Bootstrap
             'static' => 'static_support',
             'daemon' => 'daemonize',
             'profile' => 'profile',
+            'reuse-port' => 'reuse_port',
         ];
         $intKeys = ['port', 'count', 'request_limit', 'max_package_size', 'db_heart_interval', 'profile_every'];
 
