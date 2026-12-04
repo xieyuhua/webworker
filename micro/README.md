@@ -135,6 +135,9 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 | `--db-heart-interval` | 数据库连接心跳（秒，0 关闭） |
 | `--daemon` | 守护进程模式 |
 
+> 弃用告警默认关闭（避免第三方库在新 PHP 上刷屏）。排查时可用环境变量
+> `WEBWORKER_SHOW_DEPRECATIONS=true` 或在 `webworker.env` 配置 `WEBWORKER_SHOW_DEPRECATIONS=true` 开启。
+
 ## 多应用模式（think-multi-app）
 
 项目自身安装并启用了 `topthink/think-multi-app` 即可，桥接层无需额外配置。
@@ -152,11 +155,18 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 - micro SAPI 下显式提供 `PATH_INFO`，保证路由识别。
 - phar **不做逐文件压缩**：多进程 fork 会触发压缩 phar 的 crc32 校验问题。
 
+## 性能与测试
+
+- 实测基准报告见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)（常驻运行时 vs PHP-FPM）。
+- 可复现脚本在 [`bench/`](bench/)：`setup_fixture.sh`（生成零业务 TP8 测试项目）、
+  `smoke_test.sh`（功能自测）、`loadgen.py`（压测客户端）、`bench_runtime.sh`、
+  `bench_fpm.sh`、`run_all.sh`。
+
 ## 已知限制
 
 - 产物面向 **Linux x86_64**；其它平台需替换对应的 `micro.sfx`。
-- 内嵌 PHP 固定为 8.2.18；如需额外扩展，请用 [static-php-cli](https://static-php.dev)
-  自行编译 `micro.sfx` 后放入 `build/micro.sfx`。
+- 内嵌 PHP 版本由 `micro/build/micro.sfx` 决定（当前 PHP 8.3）；如需额外扩展，请用
+  [static-php-cli](https://static-php.dev) 自行编译 `micro.sfx` 后放入 `build/micro.sfx`。
 - micro SAPI 进程退出码恒为 0（PHP micro 的已知行为），不影响服务运行。
 - 请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局以兼容现有业务代码（进程内顺序执行）。
 - 自定义请求类需继承 `ThinkWebworker\Bridge\Support\think\Request`。

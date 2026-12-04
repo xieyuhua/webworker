@@ -62,6 +62,11 @@ class Bootstrap
         $globals = $config['globals'];
         $apps = $config['apps'];
 
+        // 弃用告警开关: 默认关闭, 屏蔽第三方库在新 PHP 上的 DEPRECATED 刷屏
+        if (empty($globals['show_deprecations'])) {
+            error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
+        }
+
         // 无任何应用目录: 仅在 start 时自动生成模板; 其它命令提示缺少配置
         if (empty($apps)) {
             if ($command === 'start') {

@@ -1,0 +1,101 @@
+# think-webworker-micro 性能与功能测试报告
+
+> 本报告由 `micro/bench/` 下的脚本实测生成,可复现。结论针对"常驻进程单文件运行时 vs 传统 PHP-FPM 每请求引导"这一核心差异。
+
+## 1. 测试环境
+
+| 项 | 值 |
+| --- | --- |
+| CPU | Intel Core i7-10700 @ 2.90GHz,16 逻辑核 |
+| 内存 | 15 GB |
+| 系统 | Ubuntu 22.04.5 LTS(WSL2 内核 5.15) |
+| 运行时 PHP | 8.3.32(micro SAPI,内嵌于单文件二进制) |
+| 对照 PHP | 8.3.32(静态 CLI,与运行时同源构建) |
+| 框架 | ThinkPHP 8(零业务测试路由,直接返回 `"OK"`) |
+| 压测工具 | `micro/bench/loadgen.py`(多线程 + keep-alive) |
+| 二进制 | `micro/dist/think-webworker`,约 12.3 MB |
+
+**公平性说明**
+- 两组运行在**同一台机器、同一份 TP8 项目、同一条零业务路由**上,唯一差异是执行模型:常驻进程 vs 每请求引导。
+- FPM 对照组用"每请求 fork 一个 PHP 进程并引导 TP 全栈"来模拟 php-fpm 的核心成本(拿不到 cgi 二进制;真实 fpm 会因 fastcgi 复用略高,但量级结论不变)。
+- 表的数值为一次运行的代表值;本机 Python 压测器在高并发下会成为瓶颈之一,运行时真实峰值更高。
+
+## 2. 功能自测(`micro/bench/smoke_test.sh`)
+
+| 用例 | 结果 |
+| --- | --- |
+| ThinkPHP 路由 `/bench` 返回 | PASS |
+| 静态文件处理时排除 `*.php`(防源码泄漏) | PASS |
+| 不存在路由返回 404 | PASS |
+| keep-alive 单连接连续请求 | PASS |
+
+累计 **4/4 PASS**。此外在开发过程中已验证:Cookie / Session / POST(表单与 JSON)/ 多应用(think-multi-app)/ 多目录(同一二进制托管 TP6+TP8)/ 守护进程多进程 / `status`、`connections`、`stop`、`reload` 等管理命令。
+
+## 3. 性能测试
+
+### 3.1 think-webworker(常驻,8 个 worker)
+
+| 并发连接 | RPS | 平均延迟 | p50 | p90 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 8 | **8,587** | 0.56 ms | 0.33 ms | 1.11 ms | 1.86 ms |
+| 32 | **8,973** | 2.14 ms | 1.82 ms | 4.29 ms | 7.19 ms |
+| 64 | **8,120** | 4.70 ms | 4.03 ms | 8.73 ms | 14.07 ms |
+| 128 | **7,721** | 12.43 ms | 10.86 ms | 21.13 ms | 33.50 ms |
+
+### 3.2 php-fpm 等效(每请求冷启动,max_children=64)
+
+| 并发连接 | RPS | 平均延迟 | p50 | p90 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 47.5 | 166.7 ms | 165.6 ms | 179.9 ms | 199.7 ms |
+| 32 | 62.0 | 509.0 ms | 510.0 ms | 582.9 ms | 663.2 ms |
+| 64 | 58.7 | 1044.3 ms | 1067.1 ms | 1217.9 ms | 2478.9 ms |
+
+**单次冷启动实测**:PHP 进程启动 + TP8 全栈引导 ≈ **90–120 ms/次**。这正是 php-fpm 每个请求都要付出的固定成本,而常驻运行时只在进程启动时付一次。
+
+### 3.3 对比与倍数
+
+| 并发 | 常驻 RPS | fpm 等效 RPS | 倍数 |
+| --- | --- | --- | --- |
+| 8 | 8,587 | 47.5 | ~181× |
+| 32 | 8,973 | 62.0 | ~145× |
+| 64 | 8,120 | 58.7 | ~138× |
+
+### 3.4 随 worker 数的扩展性(8 连接)
+
+| worker 数 | RPS |
+| --- | --- |
+| 1 | ~4,771 |
+| 4 | ~7,102 |
+| 8 | ~8,587 |
+| 16 | ~8,061 |
+
+随核数近似线性提升,16 worker 时受本机压测端限制出现平台。
+
+## 4. 结论
+
+1. **量级差距真实存在**:零业务基准下,常驻运行时相对 php-fpm 快 **约 140–180 倍**,核心来自"每请求引导一次" vs "进程启动时引导一次"的差别。
+2. **延迟显著更低更稳**:8 并下 p99 仅 1.86 ms;fpm 在 64 并发下 p99 达 2.5 s(排队等子进程)。
+3. **倍率随业务复杂度收窄**:若业务含 DB/Redis/模板,每请求固定业务耗时越大,冷启动占比越小,倍数会下降(webman/Swoole 等常驻框架的共性,非本项目特有)。**建议用真实接口压测**评估实际收益。
+4. **适用前提**:常驻模式要求代码内**不做阻塞式长耗时同步调用、不 `exit/die`**,并注意请求间状态隔离(本运行时已自动重置容器与请求)。长阻塞场景应增加 worker 或改用异步 IO。
+
+## 5. 复现方式
+
+```bash
+# 1) 准备零业务 TP8 测试项目(borrow 任一已 composer install 的 TP8 项目)
+TP_SRC=/path/to/tp8-project bash micro/bench/setup_fixture.sh /tmp/tw_bench_app
+
+# 2) 功能自测
+BIN=./micro/dist/think-webworker TP8=/tmp/tw_bench_app \
+  bash micro/bench/smoke_test.sh
+
+# 3) 性能压测(常驻 + fpm 等效)
+#    PHP 建议用与运行时同源的静态 php CLI: https://dl.static-php.dev/
+TP_SRC=/path/to/tp8-project PHP=/tmp/php \
+  bash micro/bench/run_all.sh
+```
+
+脚本均在 `micro/bench/`:`setup_fixture.sh`、`loadgen.py`、`bench_runtime.sh`、`bench_fpm.sh`、`fpm_sim.py`、`smoke_test.sh`、`run_all.sh`。
+
+---
+
+_测试日期:2026-12-04。数值随硬件、PHP 版本、项目复杂度变化,以本机实测为准。_

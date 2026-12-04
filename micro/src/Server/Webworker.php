@@ -94,9 +94,15 @@ class Webworker
         }
         require_once $autoloadFile;
 
+        // 目标项目初始化前先应用弃用告警开关(TP 的 Error::init 会重置 error_reporting)
+        $this->applyErrorReporting();
+
         // 实例化 Web 应用容器并初始化
         $this->app = new App($this->appDir);
         $this->app->initialize();
+
+        // 目标项目初始化后再应用一次(覆盖 TP 的 error_reporting(E_ALL))
+        $this->applyErrorReporting();
 
         // 数据库连接心跳
         if ((int) $this->options['db_heart_interval'] > 0) {
@@ -112,6 +118,18 @@ class Webworker
                 } catch (Throwable $e) {
                 }
             });
+        }
+    }
+
+    /**
+     * 应用弃用告警开关
+     * @access protected
+     * @return void
+     */
+    protected function applyErrorReporting(): void
+    {
+        if (empty($this->options['show_deprecations'])) {
+            error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
         }
     }
 

@@ -53,6 +53,8 @@ class Config
             'log_file' => '',
             // pid/log/stdout 基准目录, 默认落在第一个应用的 runtime/webworker
             'runtime_base' => '',
+            // 是否显示弃用(DEPRECATED)告警。默认关闭, 避免第三方库在新 PHP 上的弃用提示刷屏
+            'show_deprecations' => false,
         ];
     }
 
@@ -167,6 +169,7 @@ ENV;
             'WEBWORKER_PID_FILE' => ['pid_file', 'string'],
             'WEBWORKER_LOG_FILE' => ['log_file', 'string'],
             'WEBWORKER_RUNTIME_BASE' => ['runtime_base', 'string'],
+            'WEBWORKER_SHOW_DEPRECATIONS' => ['show_deprecations', 'bool'],
         ];
         foreach ($globalMap as $envKey => [$key, $type]) {
             if (isset($map[$envKey]) && $map[$envKey] !== '') {
@@ -265,7 +268,7 @@ ENV;
     protected static function fromPhpConfig(array $data): array
     {
         $globals = [];
-        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base'];
+        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base', 'show_deprecations'];
         foreach ($globalFields as $f) {
             if (array_key_exists($f, $data)) {
                 $globals[$f] = $data[$f];
