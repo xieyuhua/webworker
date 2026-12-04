@@ -158,6 +158,7 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 ## 性能与测试
 
 - 实测基准报告见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)（常驻运行时 vs PHP-FPM）。
+- 适用场景与选型指南（CPU 高 / 网络 IO 高 / 何时该用）见 [`docs/SCENARIOS.md`](docs/SCENARIOS.md)。
 - 可复现脚本在 [`bench/`](bench/)：`setup_fixture.sh`（生成零业务 TP8 测试项目）、
   `smoke_test.sh`（功能自测）、`loadgen.py`（压测客户端）、`bench_runtime.sh`、
   `bench_fpm.sh`、`run_all.sh`。
