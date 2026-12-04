@@ -483,7 +483,8 @@ class Worker
      */
     protected static $_availableEventLoops = array(
         'event'    => '\ThinkWebworker\Bridge\Runtime\Events\Event',
-        'libevent' => '\ThinkWebworker\Bridge\Runtime\Events\Libevent'
+        'libevent' => '\ThinkWebworker\Bridge\Runtime\Events\Libevent',
+        'swoole'   => '\ThinkWebworker\Bridge\Runtime\Events\Swoole',
     );
 
     /**

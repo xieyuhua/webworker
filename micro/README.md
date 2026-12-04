@@ -137,6 +137,7 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 | `--profile` | 开启每请求 CPU 剖析（写入 `<name>.cpu.log`） |
 | `--profile-every=N` | 每 N 个请求采样一次（默认 1） |
 | `--reuse-port` | 使用 SO_REUSEPORT（每进程独立监听、内核分发，部分场景可提升多核吞吐） |
+| `--event-loop=DRIVER` | 事件循环驱动：`auto`(默认)`select` `event` `ev` `libevent` `swoole` |
 
 > 弃用告警默认关闭（避免第三方库在新 PHP 上刷屏）。排查时可用环境变量
 > `WEBWORKER_SHOW_DEPRECATIONS=true` 或在 `webworker.env` 配置 `WEBWORKER_SHOW_DEPRECATIONS=true` 开启。
@@ -180,6 +181,7 @@ GET /bench  wall_us≈347  cpu_us≈347  user_us≈224  sys_us≈123
 
 - 实测基准报告见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)（常驻运行时 vs PHP-FPM）。
 - 适用场景与选型指南（CPU 高 / 网络 IO 高 / 何时该用）见 [`docs/SCENARIOS.md`](docs/SCENARIOS.md)。
+- 事件循环驱动与 **Swoole 支持/版本选型** 见 [`docs/EVENT_LOOP.md`](docs/EVENT_LOOP.md)。
 - 可复现脚本在 [`bench/`](bench/)：`setup_fixture.sh`（生成零业务 TP8 测试项目）、
   `smoke_test.sh`（功能自测）、`loadgen.py`（压测客户端）、`bench_runtime.sh`、
   `bench_fpm.sh`、`run_all.sh`。

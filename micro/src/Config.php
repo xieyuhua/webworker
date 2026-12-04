@@ -34,6 +34,8 @@ class Config
         'show_deprecations', 'profile', 'profile_every',
         // 网络层选项
         'reuse_port',
+        // 事件循环驱动
+        'event_loop',
     ];
 
     /**
@@ -65,6 +67,10 @@ class Config
             'profile_every' => 1,
             // 是否使用 SO_REUSEPORT(每个 worker 进程独立监听, 由内核分发连接, 一般可提升多核吞吐)
             'reuse_port' => false,
+            // 事件循环驱动: auto | select | event | ev | libevent | swoole
+            //   auto = 按可用扩展自动选择(优先高性能扩展, 无则 select)
+            //   swoole = 使用 Swoole 事件循环(需内嵌 PHP 含 swoole 扩展, 且版本与 PHP 匹配, 如 PHP8.3 用 Swoole 5.x)
+            'event_loop' => 'auto',
         ];
     }
 
@@ -183,6 +189,7 @@ ENV;
             'WEBWORKER_PROFILE' => ['profile', 'bool'],
             'WEBWORKER_PROFILE_EVERY' => ['profile_every', 'int'],
             'WEBWORKER_REUSE_PORT' => ['reuse_port', 'bool'],
+            'WEBWORKER_EVENT_LOOP' => ['event_loop', 'string'],
         ];
         foreach ($globalMap as $envKey => [$key, $type]) {
             if (isset($map[$envKey]) && $map[$envKey] !== '') {
@@ -378,6 +385,7 @@ ENV;
             $norm['profile'] = (bool) ($norm['profile'] ?? false);
             $norm['profile_every'] = max(1, (int) ($norm['profile_every'] ?? 1));
             $norm['reuse_port'] = (bool) ($norm['reuse_port'] ?? false);
+            $norm['event_loop'] = (string) ($norm['event_loop'] ?? 'auto');
             // 运行时基准目录(用于剖析/status 日志落盘)
             $norm['runtime_base'] = $globals['runtime_base'] ?? '';
             if (!is_array($norm['app_entrance_files'])) {

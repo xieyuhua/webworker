@@ -186,6 +186,7 @@ class Bootstrap
             'log-file' => 'log_file',
             'runtime-base' => 'runtime_base',
             'profile-every' => 'profile_every',
+            'event-loop' => 'event_loop',
         ];
         $flagKeys = [
             'static' => 'static_support',
@@ -399,6 +400,65 @@ class Bootstrap
         };
 
         TcpConnection::$defaultMaxPackageSize = (int) $globals['max_package_size'];
+
+        // 事件循环驱动选择
+        static::configureEventLoop((string) ($globals['event_loop'] ?? 'auto'));
+    }
+
+    /**
+     * 选择并校验事件循环驱动
+     * @access protected
+     * @param string $driver auto|select|event|ev|libevent|swoole
+     * @return void
+     */
+    protected static function configureEventLoop(string $driver): void
+    {
+        $ns = '\\ThinkWebworker\\Bridge\\Runtime\\Events\\';
+        $map = [
+            'select'   => $ns . 'Select',
+            'event'    => $ns . 'Event',      // 需 ext-event
+            'ev'       => $ns . 'Ev',         // 需 ext-ev
+            'libevent' => $ns . 'Libevent',   // 需 ext-libevent
+            'swoole'   => $ns . 'Swoole',     // 需 ext-swoole
+        ];
+
+        $driver = strtolower(trim($driver));
+        if ($driver === '' || $driver === 'auto') {
+            // auto: 依次探测高性能扩展, 都没有则 Select(与原生 getEventLoopName 行为一致)
+            foreach (['swoole' => 'swoole', 'event' => 'event', 'ev' => 'ev', 'libevent' => 'libevent'] as $name => $ext) {
+                if (extension_loaded($ext) && class_exists($map[$name])) {
+                    $driver = $name;
+                    break;
+                }
+            }
+            if ($driver === 'auto' || $driver === '') {
+                $driver = 'select';
+            }
+        }
+
+        if (!isset($map[$driver])) {
+            static::fail('未知的事件循环驱动: ' . $driver . ' (可选: auto|select|event|ev|libevent|swoole)');
+        }
+
+        // 校验扩展
+        $needExt = ['event' => 'event', 'ev' => 'ev', 'libevent' => 'libevent', 'swoole' => 'swoole'];
+        if (isset($needExt[$driver]) && !extension_loaded($needExt[$driver])) {
+            static::fail('事件循环驱动 "' . $driver . '" 需要 PHP 扩展 "' . $needExt[$driver] . '", 但当前内嵌 PHP 未包含。'
+                . ($driver === 'swoole'
+                    ? '请使用含 swoole 扩展的 micro.sfx(PHP8.3 需 Swoole 5.x), 并保持 swoole 版本与 PHP 匹配; 或改用 --event-loop=select。'
+                    : '请改用 --event-loop=select 或编译含该扩展的 micro.sfx。'));
+        }
+        if (!class_exists($map[$driver])) {
+            static::fail('事件循环类不存在: ' . $map[$driver]);
+        }
+
+        // 指定后才覆盖 Worker 的自动探测
+        Worker::$eventLoopClass = $map[$driver];
+
+        // Swoole: 需在主进程 fork 前开启协程调度, 否则阻塞式 IO 会卡住 reactor
+        if ($driver === 'swoole' && class_exists('\\Swoole\\Runtime') && method_exists('\\Swoole\\Runtime', 'enableCoroutine')) {
+            \Swoole\Runtime::enableCoroutine(true, SWOOLE_HOOK_ALL);
+        }
     }
 
     /**
