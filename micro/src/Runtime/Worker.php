@@ -666,7 +666,18 @@ class Worker
             return;
         }
 
-        static::$_statisticsFile =  static::$statusFile ? static::$statusFile : __DIR__ . '/../workerman-' .posix_getpid().'.status';
+        if (!empty(static::$statusFile)) {
+            static::$_statisticsFile = static::$statusFile;
+        } else {
+            // 兜底: 默认目录可能是只读的 phar 内部, 改用系统临时目录(便于以 phar 形式运行时仍能写统计)
+            $statistics_file = __DIR__ . '/../workerman-' . \posix_getpid() . '.status';
+            $statistics_dir  = \dirname($statistics_file);
+            if (\strpos($statistics_file, 'phar://') === 0 || !@\is_writable($statistics_dir)) {
+                static::$_statisticsFile = \rtrim(\sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'workerman-' . \posix_getpid() . '.status';
+            } else {
+                static::$_statisticsFile = $statistics_file;
+            }
+        }
 
         foreach (static::$_workers as $worker) {
             // Worker name.

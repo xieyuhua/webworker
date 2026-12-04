@@ -1,1 +1,0 @@
-<?php echo ini_get("phar.readonly")."\n";

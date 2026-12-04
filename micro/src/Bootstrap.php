@@ -369,6 +369,11 @@ class Bootstrap
         Worker::$logFile = $logFile;
         Worker::$stdoutFile = $stdoutFile;
 
+        // status/connections 统计数据文件: 必须落在可写目录。
+        // 默认值在 __DIR__ 内, 打包成 phar 后为只读, 会导致 status/connections 无输出。
+        // 这里统一放到可写的 runtime 目录(与 master pid 文件名一致, 保证 start/status 指向同一文件)。
+        Worker::$statusFile = $baseDir . $globals['master_name'] . '.status';
+
         if (!empty($globals['daemonize'])) {
             Worker::$daemonize = true;
         }
