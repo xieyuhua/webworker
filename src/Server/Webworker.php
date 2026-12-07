@@ -71,6 +71,18 @@ class Webworker
     protected $profileCounter = 0;
 
     /**
+     * 本请求 SQL 条数(剖析用)
+     * @var int
+     */
+    protected $profileQueryCount = 0;
+
+    /**
+     * 本请求 SQL 总耗时秒数(剖析用)
+     * @var float
+     */
+    protected $profileQueryTime = 0.0;
+
+    /**
      * 架构函数
      * @access public
      * @param array $options 单个应用配置
@@ -146,6 +158,21 @@ class Webworker
         // 目标项目初始化后再应用一次(覆盖 TP 的 error_reporting(E_ALL))
         $this->applyErrorReporting();
 
+        // 剖析: 注册 SQL 统计回调(仅统计条数与总耗时, 不改变用户已有 listen)
+        if ($this->profileEnabled) {
+            try {
+                $this->app->db->listen(function ($sql, $runTime, $master = null) {
+                    if (is_string($sql) && str_starts_with($sql, 'CONNECT:')) {
+                        return;
+                    }
+                    $this->profileQueryCount++;
+                    $this->profileQueryTime += (float) $runTime;
+                });
+            } catch (Throwable $e) {
+                // 统计失败不影响服务
+            }
+        }
+
         // 数据库连接心跳
         if ((int) $this->options['db_heart_interval'] > 0) {
             Timer::add((int) $this->options['db_heart_interval'], function () {
@@ -185,7 +212,13 @@ class Webworker
     public function onMessage(TcpConnection $connection, Request $request): void
     {
         // 记录本次请求起点(CPU 用时 + wall time)
-        $profileStart = $this->profileEnabled ? $this->profileStart() : null;
+        if ($this->profileEnabled) {
+            $this->profileQueryCount = 0;
+            $this->profileQueryTime  = 0.0;
+            $profileStart = $this->profileStart();
+        } else {
+            $profileStart = null;
+        }
 
         // 静态文件支持(命中也计入 request_limit)
         if (!empty($this->options['static_support']) && $this->serveStatic($connection, $request)) {
@@ -301,7 +334,7 @@ class Webworker
         $peak   = \memory_get_peak_usage();
 
         $line = \sprintf(
-            "%s\tpid=%d\tcode=%d\t%s %s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tsys_ratio=%.2f\tmem=%d\tpeak=%d\n",
+            "%s\tpid=%d\tcode=%d\t%s %s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tsys_ratio=%.2f\tqueries=%d\tdb_us=%d\tmem=%d\tpeak=%d\n",
             \date('Y-m-d H:i:s'),
             \getmypid(),
             $code,
@@ -312,6 +345,8 @@ class Webworker
             $cpuUser,
             $cpuSys,
             $cpu > 0 ? $cpuSys / $cpu : 0,
+            $this->profileQueryCount,
+            (int) round($this->profileQueryTime * 1000000),
             $mem,
             $peak
         );

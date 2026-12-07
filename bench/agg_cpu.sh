@@ -11,12 +11,14 @@ awk -F'\t' '
     if($i ~ /^user_us=/){split($i,b,"=");u=b[2]}
     if($i ~ /^sys_us=/){split($i,d,"=");s=d[2]}
     if($i ~ /^wall_us=/){split($i,e,"=");w=e[2]}
-    if($i ~ /GET/){r=$i}
+    if($i ~ /^queries=/){split($i,q,"=");qn=q[2]}
+    if($i ~ /^db_us=/){split($i,z,"=");db=z[2]}
+    if($i ~ /GET|POST|PUT|DELETE|PATCH/){r=$i}
   }
-  n[r]++; cu[r]+=c; uu[r]+=u; su[r]+=s; wu[r]+=w
+  cnt[r]++; cu[r]+=c; uu[r]+=u; su[r]+=s; wu[r]+=w; qq[r]+=qn; dd[r]+=db
 }
 END{
-  for(k in n)
-    printf "%-18s n=%d  avg_cpu_us=%.0f  avg_user_us=%.0f  avg_sys_us=%.0f  avg_wall_us=%.0f\n",
-      k, n[k], cu[k]/n[k], uu[k]/n[k], su[k]/n[k], wu[k]/n[k]
+  for(k in cnt)
+    printf "%-24s n=%d  cpu_us=%.0f  user_us=%.0f  sys_us=%.0f  wall_us=%.0f  queries=%.1f  db_us=%.0f\n",
+      k, cnt[k], cu[k]/cnt[k], uu[k]/cnt[k], su[k]/cnt[k], wu[k]/cnt[k], qq[k]/cnt[k], dd[k]/cnt[k]
 }' "$F" | sort

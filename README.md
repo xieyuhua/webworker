@@ -148,17 +148,26 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 ### 每请求 CPU 剖析（判定 CPU 是计算还是框架/IO）
 
 用 `--profile` 启动后，每个请求的 CPU 用时写入 `<app>/runtime/webworker/<name>.cpu.log`，每行包含：
-`wall_us`（实际耗时）、`cpu_us`（CPU 时间）、`user_us`（用户态）、`sys_us`（系统态）、`sys_ratio`、`mem/peak`。
+`wall_us`（实际耗时）、`cpu_us`（CPU 时间）、`user_us`（用户态）、`sys_us`（系统态）、`sys_ratio`、`queries`（本请求 SQL 条数）、`db_us`（本请求 SQL 总耗时，微秒）、`mem/peak`。
 
 判读方法：
 - **`user_us` 占绝大头** → 用户态计算。再对比"零业务路由"的基线：真实接口远高于基线，说明是**业务计算**主导（换框架不加速，应优化代码/加机器/队列）；若与基线接近，则是**框架/引导开销**主导（常驻已吃到红利）。
+- **`queries` 很大** → N+1 / 循环查库：把结果合并成一次查询（`whereIn`、`group by`），或在 SQL 里聚合。
+- **`db_us` 占 `wall_us` 的绝大部分、而 `cpu_us` 不高** → 瓶颈在数据库/IO（加索引、异步化）；`db_us` 小而 `cpu_us` 巨大 → 瓶颈是 PHP 计算。
 - **`sys_ratio` 高 / `sys_us` 明显** → 系统调用、网络、IO 等待为主（`strace -c -p <pid>` 可进一步定位）。
 - `wall_us` 远大于 `cpu_us` → 进程在等待（IO/锁），CPU 没被真正吃满。
 
 示例（某 TP8 零业务路由，单 worker 顺序请求，仅供参考）：
 
 ```
-GET /bench  wall_us≈347  cpu_us≈347  user_us≈224  sys_us≈123
+GET /bench  wall_us≈347  cpu_us≈347  user_us≈224  sys_us≈123  queries=0  db_us=0
+```
+
+按路由聚合（`bench/agg_cpu.sh`）会输出平均 `cpu/user/sys/wall` 与 `queries/db_us`：
+
+```
+GET /one   n=3  cpu_us=5218  user_us=746   sys_us=4472  wall_us=10335  queries=1.3   db_us=69
+GET /slow  n=3  cpu_us=1830  user_us=948   sys_us=881   wall_us=1829   queries=21.0  db_us=391
 ```
 
 即约 2/3 在用户态（主要是 TP 路由/中间件/响应构建），1/3 在网络 syscall —— 桥接层自身占比很小。
