@@ -252,6 +252,12 @@ ENV;
             // 默认查找: 当前工作目录 / 二进制所在目录 下的 webworker.env 或 webworker.php
             $cwd = getcwd() ?: '.';
             $binDir = $env['WW_BIN_DIR'] ?? '';
+            if ($binDir === '' && isset($_SERVER['argv'][0])) {
+                $realBin = realpath($_SERVER['argv'][0]);
+                if ($realBin !== false) {
+                    $binDir = dirname($realBin);
+                }
+            }
             foreach ([$cwd, $binDir] as $base) {
                 if ($base === '') {
                     continue;
@@ -288,7 +294,7 @@ ENV;
     protected static function fromPhpConfig(array $data): array
     {
         $globals = [];
-        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base', 'show_deprecations'];
+        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base', 'show_deprecations', 'profile', 'profile_every', 'reuse_port', 'event_loop'];
         foreach ($globalFields as $f) {
             if (array_key_exists($f, $data)) {
                 $globals[$f] = $data[$f];
