@@ -333,24 +333,67 @@ class Webworker
         $mem    = \memory_get_usage();
         $peak   = \memory_get_peak_usage();
 
+        $dbUs = (int) round($this->profileQueryTime * 1000000);
+
         $line = \sprintf(
-            "%s\tpid=%d\tcode=%d\t%s %s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tsys_ratio=%.2f\tqueries=%d\tdb_us=%d\tmem=%d\tpeak=%d\n",
+            "%s\tpid=%d\tcode=%d\t%s %s\twall=%s\tcpu=%s\tuser=%s\tsys=%s\tsys_ratio=%.2f\tqueries=%d\tdb=%s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tdb_us=%d\tmem=%s\tpeak=%s\n",
             \date('Y-m-d H:i:s'),
             \getmypid(),
             $code,
             $method,
             $uri,
+            $this->formatDuration($wall),
+            $this->formatDuration($cpu),
+            $this->formatDuration($cpuUser),
+            $this->formatDuration($cpuSys),
+            $cpu > 0 ? $cpuSys / $cpu : 0,
+            $this->profileQueryCount,
+            $this->formatDuration($dbUs),
             $wall,
             $cpu,
             $cpuUser,
             $cpuSys,
-            $cpu > 0 ? $cpuSys / $cpu : 0,
-            $this->profileQueryCount,
-            (int) round($this->profileQueryTime * 1000000),
-            $mem,
-            $peak
+            $dbUs,
+            $this->formatBytes($mem),
+            $this->formatBytes($peak)
         );
         @\file_put_contents($this->profileLog, $line, \FILE_APPEND | \LOCK_EX);
+    }
+
+    /**
+     * 将微秒格式化为带单位的可读字符串(µs / ms / s)
+     * @access protected
+     * @param int $us 微秒
+     * @return string
+     */
+    protected function formatDuration(int $us): string
+    {
+        if ($us < 1000) {
+            return $us . 'us';
+        }
+        $ms = $us / 1000;
+        if ($ms < 1000) {
+            return \rtrim(\rtrim(\number_format($ms, 3, '.', ''), '0'), '.') . 'ms';
+        }
+        $s = $ms / 1000;
+        return \rtrim(\rtrim(\number_format($s, 3, '.', ''), '0'), '.') . 's';
+    }
+
+    /**
+     * 将字节数格式化为可读字符串(B / KB / MB)
+     * @access protected
+     * @param int $bytes
+     * @return string
+     */
+    protected function formatBytes(int $bytes): string
+    {
+        if ($bytes < 1024) {
+            return $bytes . 'B';
+        }
+        if ($bytes < 1048576) {
+            return \rtrim(\rtrim(\number_format($bytes / 1024, 1, '.', ''), '0'), '.') . 'KB';
+        }
+        return \rtrim(\rtrim(\number_format($bytes / 1048576, 2, '.', ''), '0'), '.') . 'MB';
     }
 
     /**

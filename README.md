@@ -147,8 +147,24 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 
 ### 每请求 CPU 剖析（判定 CPU 是计算还是框架/IO）
 
-用 `--profile` 启动后，每个请求的 CPU 用时写入 `<app>/runtime/webworker/<name>.cpu.log`，每行包含：
-`wall_us`（实际耗时）、`cpu_us`（CPU 时间）、`user_us`（用户态）、`sys_us`（系统态）、`sys_ratio`、`queries`（本请求 SQL 条数）、`db_us`（本请求 SQL 总耗时，微秒）、`mem/peak`。
+用 `--profile` 启动后，每个请求的 CPU 用时写入 `<app>/runtime/webworker/<name>.cpu.log`，每行同时包含**可读单位**与**原始微秒**两种表示：
+
+| 字段 | 说明 |
+| --- | --- |
+| `wall` / `wall_us` | 实际耗时（可读单位，如 `1.86ms` / 原始微秒 `1864`） |
+| `cpu` / `cpu_us` | CPU 时间（user+sys） |
+| `user` / `user_us` | 用户态 CPU |
+| `sys` / `sys_us` | 内核态 CPU |
+| `sys_ratio` | 系统态占比 |
+| `queries` | 本请求 SQL 条数 |
+| `db` / `db_us` | 本请求 SQL 总耗时 |
+| `mem` / `peak` | 当前/峰值内存（如 `6.18MB`） |
+
+示例：
+```
+... GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
+    queries=21 db=417us wall_us=1864 cpu_us=1865 user_us=622 sys_us=1243 db_us=417 mem=6.18MB peak=6.2MB
+```
 
 判读方法：
 - **`user_us` 占绝大头** → 用户态计算。再对比"零业务路由"的基线：真实接口远高于基线，说明是**业务计算**主导（换框架不加速，应优化代码/加机器/队列）；若与基线接近，则是**框架/引导开销**主导（常驻已吃到红利）。
