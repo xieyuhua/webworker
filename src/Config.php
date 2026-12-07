@@ -82,35 +82,86 @@ class Config
     {
         return <<<'ENV'
 # ============================================================
-# think-webworker 启动配置(环境变量 / 配置文件二选一均可)
-# 直接编辑本文件后启动:  ./think-webworker start
-# 也可以用环境变量或命令行覆盖其中任意项
+# think-webworker 启动配置(配置文件 / 环境变量二选一均可)
+#   - 本文件放在"当前工作目录"或"二进制所在目录", 启动器会自动读取
+#   - 启动:  ./think-webworker start -d
+#   - 优先级: 内置默认 < 环境变量 < 本配置文件 < 命令行参数
+#   - 任何一项都可以用命令行(如 --port=9000)或环境变量临时覆盖
 # ============================================================
 
-# ---- 全局默认(可被每个应用单独覆盖) ----
+# ================= 全局默认(可被每个应用各自的 APPn_* 覆盖) =================
+
+# 主进程名: 决定 pid/log/stdout 文件名; stop/status 需用相同的名字定位
 WEBWORKER_MASTER_NAME=think-webworker
+
+# 默认监听地址(0.0.0.0 监听所有网卡; 127.0.0.1 仅本机)
 WEBWORKER_HOST=0.0.0.0
+
+# 默认端口(每个应用也可用 APPn_PORT 单独指定)
+WEBWORKER_PORT=8989
+
+# 每个应用的 worker 进程数(建议设为 CPU 核数; IO 阻塞型可适当多开)
 WEBWORKER_COUNT=1
+
+# 是否开启静态文件支持(直接从 <应用>/public 提供静态资源; 静态 PHP 会被拦截不执行)
 WEBWORKER_STATIC=false
+
+# 每个 worker 处理多少请求后自动重启(防内存缓慢增长; 0 表示不重启)
 WEBWORKER_REQUEST_LIMIT=10000
-# 单条请求最大字节
+
+# 单条请求最大字节数(默认 10MB)
 WEBWORKER_MAX_PACKAGE_SIZE=10485760
 
-# ---- 应用(一个二进制可托管多个目录/项目) ----
-# 只写一个应用时可用 APP_DIR / APP_PORT
-# 多个应用使用 APP1_*、APP2_* ... 依次递增
+# 数据库连接心跳(秒): >0 时定时执行 select 1 保活, 防止连接被断开; 0 关闭
+WEBWORKER_DB_HEART_INTERVAL=0
 
+# pid/log/stdout/cpu 剖析文件的基准目录
+# 留空: 默认落在"第一个应用"的 runtime/webworker/
+# 例: WEBWORKER_RUNTIME_BASE=/var/log/think-webworker
+WEBWORKER_RUNTIME_BASE=
+
+# 是否显示 PHP 弃用(DEPRECATED)告警; 默认 false 避免第三方库在新 PHP 上刷屏
+WEBWORKER_SHOW_DEPRECATIONS=false
+
+# ---- 每请求 CPU 剖析(排查性能: 判断 CPU 花在业务计算 / 框架 / 网络IO) ----
+# true 时每个请求记录一行到 <应用>/runtime/webworker/<应用名>.cpu.log
+WEBWORKER_PROFILE=false
+# 每多少个请求采样一次(1 = 每请求都记; 生产排查建议 100 之类以降低开销)
+WEBWORKER_PROFILE_EVERY=1
+
+# ---- 事件循环驱动 ----
+# auto    = 按可用扩展自动选择(优先 swoole/event/ev, 否则 select)
+# select  = 内置 stream_select(零依赖, 默认最稳)
+# event   = 需 ext-event;  ev = 需 ext-ev;  libevent = 需 ext-libevent
+# swoole  = 需内嵌 PHP 含 swoole 扩展(PHP8.3 用 Swoole 5.x), 会自动开启协程
+# 注意: 当前官方预编译 micro.sfx 不含 swoole/event 等, 默认只能 select
+WEBWORKER_EVENT_LOOP=auto
+
+# 是否启用 SO_REUSEPORT(每进程独立监听由内核分发; 部分高核数场景更快)
+WEBWORKER_REUSE_PORT=false
+
+# ================= 应用(一个二进制可托管多个目录 / 项目) =================
+# 单应用可写 APP_DIR / APP_PORT / APP_NAME;
+# 多应用用 APP1_*、APP2_* ... 依次递增(DIR 必填, 其余可选, 端口缺省自动+1)
+# 每个应用还可以覆盖全局项: APPn_HOST/COUNT/STATIC/REQUEST_LIMIT/
+#   MAX_PACKAGE_SIZE/DB_HEART_INTERVAL/PROFILE/PROFILE_EVERY 等
+
+# ---- 应用 1(必填) ----
 APP1_DIR=/www/site1
 APP1_PORT=8001
 APP1_NAME=site1
 # APP1_COUNT=2
 # APP1_STATIC=true
+# APP1_PROFILE=false
+# APP1_PROFILE_EVERY=1
 
+# ---- 应用 2(可选) ----
 # APP2_DIR=/www/site2
 # APP2_PORT=8002
 # APP2_NAME=site2
 
-# ---- 多应用(ThinkPHP think-multi-app)无需额外配置, 项目自身支持即可 ----
+# ============ 多应用模式(ThinkPHP think-multi-app) ============
+# 项目自身安装并启用 think-multi-app 即可, 无需在此额外配置(/admin、/api 等按框架规则访问)
 ENV;
     }
 
