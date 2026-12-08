@@ -11,39 +11,31 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http;
+
+use Stringable;
+
+use function str_replace;
 
 /**
  * Class ServerSentEvents
- * @package Workerman\Protocols\Http
+ * @package ThinkWebworker\Bridge\Runtime\Protocols\Http
  */
-class ServerSentEvents
+class ServerSentEvents implements Stringable
 {
-    /**
-     * Data.
-     * @var array
-     */
-    protected $_data = null;
-
     /**
      * ServerSentEvents constructor.
      * $data for example ['event'=>'ping', 'data' => 'some thing', 'id' => 1000, 'retry' => 5000]
-     * @param array $data
      */
-    public function __construct(array $data)
-    {
-        $this->_data = $data;
-    }
+    public function __construct(protected array $data) {}
 
-    /**
-     * __toString.
-     *
-     * @return string
-     */
-    public function __toString()
+    public function __toString(): string
     {
         $buffer = '';
-        $data = $this->_data;
+        $data = $this->data;
         if (isset($data[''])) {
             $buffer = ": {$data['']}\n";
         }
@@ -59,6 +51,6 @@ class ServerSentEvents
         if (isset($data['data'])) {
             $buffer .= 'data: ' . str_replace("\n", "\ndata: ", $data['data']) . "\n";
         }
-        return $buffer . "\n";
+        return "$buffer\n";
     }
 }

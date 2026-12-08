@@ -6,278 +6,293 @@
  * For full copyright and license information, please see the MIT-LICENSE.txt
  * Redistributions of files must retain the above copyright notice.
  *
- * @author    Ares<aresrr#qq.com>
+ * @author    walkor<walkor@workerman.net>
  * @link      http://www.workerman.net/
- * @link      https://github.com/ares333/Workerman
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Events;
 
-use ThinkWebworker\Bridge\Runtime\Worker;
-use Swoole\Event;
-use Swoole\Timer;
 use Swoole\Coroutine;
+use Swoole\Event;
+use Swoole\Process;
+use Swoole\Timer;
+use Throwable;
 
-class Swoole implements EventInterface
+final class Swoole implements EventInterface
 {
-
-    protected $_timer = array();
-
-    protected $_timerOnceMap = array();
-
-    protected $mapId = 0;
-
-    protected $_fd = array();
-
-    // milisecond
-    public static $signalDispatchInterval = 500;
-
-    protected $_hasSignal = false;
-
-    protected $_readEvents = array();
-
-    protected $_writeEvents = array();
+    /**
+     * All listeners for read timer
+     *
+     * @var array<int, int>
+     */
+    private array $eventTimer = [];
 
     /**
+     * All listeners for read event.
      *
+     * @var array<int, array>
+     */
+    private array $readEvents = [];
+
+    /**
+     * All listeners for write event.
+     *
+     * @var array<int, array>
+     */
+    private array $writeEvents = [];
+
+    /**
+     * @var ?callable
+     */
+    private $errorHandler = null;
+
+    private bool $stopping = false;
+
+    /**
+     * Constructor.
+     */
+    public function __construct()
+    {
+        Coroutine::set(['hook_flags' => SWOOLE_HOOK_ALL]);
+    }
+
+    /**
      * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::add()
      */
-    public function add($fd, $flag, $func, $args = array())
+    public function delay(float $delay, callable $func, array $args = []): int
     {
-        switch ($flag) {
-            case self::EV_SIGNAL:
-                $res = \pcntl_signal($fd, $func, false);
-                if (! $this->_hasSignal && $res) {
-                    Timer::tick(static::$signalDispatchInterval,
-                        function () {
-                            \pcntl_signal_dispatch();
-                        });
-                    $this->_hasSignal = true;
-                }
-                return $res;
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE:
-                $method = self::EV_TIMER === $flag ? 'tick' : 'after';
-                if ($this->mapId > \PHP_INT_MAX) {
-                    $this->mapId = 0;
-                }
-                $mapId = $this->mapId++;
-                $t = (int)($fd * 1000);
-                if ($t < 1) {
-                    $t = 1;
-                }
-                $timer_id = Timer::$method($t,
-                    function ($timer_id = null) use ($func, $args, $mapId) {
-                        try {
-                            \call_user_func_array($func, (array)$args);
-                        } catch (\Exception $e) {
-                            Worker::stopAll(250, $e);
-                        } catch (\Error $e) {
-                            Worker::stopAll(250, $e);
-                        }
-                        // EV_TIMER_ONCE
-                        if (! isset($timer_id)) {
-                            // may be deleted in $func
-                            if (\array_key_exists($mapId, $this->_timerOnceMap)) {
-                                $timer_id = $this->_timerOnceMap[$mapId];
-                                unset($this->_timer[$timer_id],
-                                    $this->_timerOnceMap[$mapId]);
-                            }
-                        }
-                    });
-                if ($flag === self::EV_TIMER_ONCE) {
-                    $this->_timerOnceMap[$mapId] = $timer_id;
-                    $this->_timer[$timer_id] = $mapId;
-                } else {
-                    $this->_timer[$timer_id] = null;
-                }
-                return $timer_id;
-            case self::EV_READ:
-            case self::EV_WRITE:
-                $fd_key = (int) $fd;
-                if ($flag === self::EV_READ) {
-                    $this->_readEvents[$fd_key] = $func;
-                } else {
-                    $this->_writeEvents[$fd_key] = $func;
-                }
-                if (!isset($this->_fd[$fd_key])) {
-                    if ($flag === self::EV_READ) {
-                        $res = Event::add($fd, [$this, 'callRead'], null, SWOOLE_EVENT_READ);
-                        $fd_type = SWOOLE_EVENT_READ;
-                    } else {
-                        $res = Event::add($fd, null, $func, SWOOLE_EVENT_WRITE);
-                        $fd_type = SWOOLE_EVENT_WRITE;
-                    }
-                    if ($res) {
-                        $this->_fd[$fd_key] = $fd_type;
-                    }
-                } else {
-                    $fd_val = $this->_fd[$fd_key];
-                    $res = true;
-                    if ($flag === self::EV_READ) {
-                        if (($fd_val & SWOOLE_EVENT_READ) !== SWOOLE_EVENT_READ) {
-                            $res = Event::set($fd, $func, null,
-                                SWOOLE_EVENT_READ | SWOOLE_EVENT_WRITE);
-                            $this->_fd[$fd_key] |= SWOOLE_EVENT_READ;
-                        }
-                    } else {
-                        if (($fd_val & SWOOLE_EVENT_WRITE) !== SWOOLE_EVENT_WRITE) {
-                            $res = Event::set($fd, null, $func,
-                                SWOOLE_EVENT_READ | SWOOLE_EVENT_WRITE);
-                            $this->_fd[$fd_key] |= SWOOLE_EVENT_WRITE;
-                        }
-                    }
-                }
-                return $res;
-        }
+        $t = (int)($delay * 1000);
+        $t = max($t, 1);
+        $timerId = Timer::after($t, function () use ($func, $args, &$timerId) {
+            unset($this->eventTimer[$timerId]);
+            $this->safeCall($func, $args);
+        });
+        $this->eventTimer[$timerId] = $timerId;
+        return $timerId;
     }
 
     /**
-     * @param $fd
-     * @return void
-     */
-    protected function callRead($stream)
-    {
-        $fd = (int) $stream;
-        if (isset($this->_readEvents[$fd])) {
-            try {
-                \call_user_func($this->_readEvents[$fd], $stream);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
-            }
-        }
-    }
-
-    /**
-     * @param $fd
-     * @return void
-     */
-    protected function callWrite($stream)
-    {
-        $fd = (int) $stream;
-        if (isset($this->_writeEvents[$fd])) {
-            try {
-                \call_user_func($this->_writeEvents[$fd], $stream);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
-            }
-        }
-    }
-
-    /**
-     *
      * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::del()
      */
-    public function del($fd, $flag)
+    public function offDelay(int $timerId): bool
     {
-        switch ($flag) {
-            case self::EV_SIGNAL:
-                return \pcntl_signal($fd, SIG_IGN, false);
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE:
-                // already remove in EV_TIMER_ONCE callback.
-                if (! \array_key_exists($fd, $this->_timer)) {
-                    return true;
-                }
-                $res = Timer::clear($fd);
-                if ($res) {
-                    $mapId = $this->_timer[$fd];
-                    if (isset($mapId)) {
-                        unset($this->_timerOnceMap[$mapId]);
-                    }
-                    unset($this->_timer[$fd]);
-                }
-                return $res;
-            case self::EV_READ:
-            case self::EV_WRITE:
-                $fd_key = (int) $fd;
-                if ($flag === self::EV_READ) {
-                    unset($this->_readEvents[$fd_key]);
-                } elseif ($flag === self::EV_WRITE) {
-                    unset($this->_writeEvents[$fd_key]);
-                }
-                if (isset($this->_fd[$fd_key])) {
-                    $fd_val = $this->_fd[$fd_key];
-                    if ($flag === self::EV_READ) {
-                        $flag_remove = ~ SWOOLE_EVENT_READ;
-                    } else {
-                        $flag_remove = ~ SWOOLE_EVENT_WRITE;
-                    }
-                    $fd_val &= $flag_remove;
-                    if (0 === $fd_val) {
-                        $res = Event::del($fd);
-                        if ($res) {
-                            unset($this->_fd[$fd_key]);
-                        }
-                    } else {
-                        $res = Event::set($fd, null, null, $fd_val);
-                        if ($res) {
-                            $this->_fd[$fd_key] = $fd_val;
-                        }
-                    }
-                } else {
-                    $res = true;
-                }
-                return $res;
+        if (isset($this->eventTimer[$timerId])) {
+            Timer::clear($timerId);
+            unset($this->eventTimer[$timerId]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offRepeat(int $timerId): bool
+    {
+        return $this->offDelay($timerId);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function repeat(float $interval, callable $func, array $args = []): int
+    {
+        $t = (int)($interval * 1000);
+        $t = max($t, 1);
+        $timerId = Timer::tick($t, function () use ($func, $args) {
+            $this->safeCall($func, $args);
+        });
+        $this->eventTimer[$timerId] = $timerId;
+        return $timerId;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onReadable($stream, callable $func): void
+    {
+        $fd = (int)$stream;
+        if (!isset($this->readEvents[$fd]) && !isset($this->writeEvents[$fd])) {
+            Event::add($stream, fn () => $this->callRead($fd), null, SWOOLE_EVENT_READ);
+        } elseif (isset($this->writeEvents[$fd])) {
+            Event::set($stream, fn () => $this->callRead($fd), null, SWOOLE_EVENT_READ | SWOOLE_EVENT_WRITE);
+        } else {
+            Event::set($stream, fn () => $this->callRead($fd), null, SWOOLE_EVENT_READ);
+        }
+
+        $this->readEvents[$fd] = [$func, [$stream]];
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offReadable($stream): bool
+    {
+        $fd = (int)$stream;
+        if (!isset($this->readEvents[$fd])) {
+            return false;
+        }
+        unset($this->readEvents[$fd]);
+        if (!isset($this->writeEvents[$fd])) {
+            Event::del($stream);
+            return true;
+        }
+        Event::set($stream, null, null, SWOOLE_EVENT_WRITE);
+        return true;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onWritable($stream, callable $func): void
+    {
+        $fd = (int)$stream;
+        if (!isset($this->readEvents[$fd]) && !isset($this->writeEvents[$fd])) {
+            Event::add($stream, null, fn () => $this->callWrite($fd), SWOOLE_EVENT_WRITE);
+        } elseif (isset($this->readEvents[$fd])) {
+            Event::set($stream, null, fn () => $this->callWrite($fd), SWOOLE_EVENT_WRITE | SWOOLE_EVENT_READ);
+        } else {
+            Event::set($stream, null, fn () =>$this->callWrite($fd), SWOOLE_EVENT_WRITE);
+        }
+
+        $this->writeEvents[$fd] = [$func, [$stream]];
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offWritable($stream): bool
+    {
+        $fd = (int)$stream;
+        if (!isset($this->writeEvents[$fd])) {
+            return false;
+        }
+        unset($this->writeEvents[$fd]);
+        if (!isset($this->readEvents[$fd])) {
+            Event::del($stream);
+            return true;
+        }
+        Event::set($stream, null, null, SWOOLE_EVENT_READ);
+        return true;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onSignal(int $signal, callable $func): void
+    {
+        Process::signal($signal, fn () => $this->safeCall($func, [$signal]));
+    }
+
+    /**
+     * Please see https://wiki.swoole.com/#/process/process?id=signal
+     * {@inheritdoc}
+     */
+    public function offSignal(int $signal): bool
+    {
+        return Process::signal($signal, null);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function deleteAllTimer(): void
+    {
+        foreach ($this->eventTimer as $timerId) {
+            Timer::clear($timerId);
         }
     }
 
     /**
-     *
      * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::clearAllTimer()
      */
-    public function clearAllTimer()
+    public function run(): void
     {
-        foreach (array_keys($this->_timer) as $v) {
-            Timer::clear($v);
-        }
-        $this->_timer = array();
-        $this->_timerOnceMap = array();
-    }
-
-    /**
-     *
-     * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::loop()
-     */
-    public function loop()
-    {
+        // Avoid process exit due to no listening
+        Timer::tick(100000000, static fn() => null);
         Event::wait();
     }
 
     /**
+     * Destroy loop.
      *
-     * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::destroy()
+     * @return void
      */
-    public function destroy()
+    public function stop(): void
     {
+        if ($this->stopping) {
+            return;
+        }
+        $this->stopping = true;
+        // Cancel all coroutines before Event::exit
         foreach (Coroutine::listCoroutines() as $coroutine) {
             Coroutine::cancel($coroutine);
         }
+        // Wait for coroutines to exit
+        usleep(200000);
         Event::exit();
     }
 
     /**
+     * Get timer count.
      *
-     * {@inheritdoc}
-     *
-     * @see \ThinkWebworker\Bridge\Runtime\Events\EventInterface::getTimerCount()
+     * @return integer
      */
-    public function getTimerCount()
+    public function getTimerCount(): int
     {
-        return \count($this->_timer);
+        return count($this->eventTimer);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function setErrorHandler(callable $errorHandler): void
+    {
+        $this->errorHandler = $errorHandler;
+    }
+
+    /**
+     * @param $fd
+     * @return void
+     */
+    private function callRead($fd)
+    {
+        if (isset($this->readEvents[$fd])) {
+            $this->safeCall($this->readEvents[$fd][0], $this->readEvents[$fd][1]);
+        }
+    }
+
+    /**
+     * @param $fd
+     * @return void
+     */
+    private function callWrite($fd)
+    {
+        if (isset($this->writeEvents[$fd])) {
+            $this->safeCall($this->writeEvents[$fd][0], $this->writeEvents[$fd][1]);
+        }
+    }
+
+    /**
+     * @param callable $func
+     * @param array $args
+     * @return void
+     */
+    private function safeCall(callable $func, array $args = []): void
+    {
+        Coroutine::create(function() use ($func, $args) {
+            try {
+                $func(...$args);
+            } catch (Throwable $e) {
+                if ($this->errorHandler === null) {
+                    echo $e;
+                } else {
+                    ($this->errorHandler)($e);
+                }
+            }
+        });
     }
 }

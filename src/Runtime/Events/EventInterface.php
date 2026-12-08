@@ -11,97 +11,133 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Events;
 
 interface EventInterface
 {
     /**
-     * Read event.
+     * Delay the execution of a callback.
      *
-     * @var int
+     * @param float $delay
+     * @param callable(mixed...): void $func
+     * @param array $args
+     * @return int
      */
-    const EV_READ = 1;
+    public function delay(float $delay, callable $func, array $args = []): int;
 
     /**
-     * Write event.
+     * Delete a delay timer.
      *
-     * @var int
-     */
-    const EV_WRITE = 2;
-
-    /**
-     * Except event
-     *
-     * @var int
-     */
-    const EV_EXCEPT = 3;
-
-    /**
-     * Signal event.
-     *
-     * @var int
-     */
-    const EV_SIGNAL = 4;
-
-    /**
-     * Timer event.
-     *
-     * @var int
-     */
-    const EV_TIMER = 8;
-
-    /**
-     * Timer once event.
-     *
-     * @var int
-     */
-    const EV_TIMER_ONCE = 16;
-
-    /**
-     * Add event listener to event loop.
-     *
-     * @param mixed    $fd
-     * @param int      $flag
-     * @param callable $func
-     * @param array    $args
+     * @param int $timerId
      * @return bool
      */
-    public function add($fd, $flag, $func, $args = array());
+    public function offDelay(int $timerId): bool;
 
     /**
-     * Remove event listener from event loop.
+     * Repeatedly execute a callback.
      *
-     * @param mixed $fd
-     * @param int   $flag
+     * @param float $interval
+     * @param callable(mixed...): void $func
+     * @param array $args
+     * @return int
+     */
+    public function repeat(float $interval, callable $func, array $args = []): int;
+
+    /**
+     * Delete a repeat timer.
+     *
+     * @param int $timerId
      * @return bool
      */
-    public function del($fd, $flag);
+    public function offRepeat(int $timerId): bool;
 
     /**
-     * Remove all timers.
+     * Execute a callback when a stream resource becomes readable or is closed for reading.
+     *
+     * @param resource $stream
+     * @param callable(resource): void $func
+     * @return void
+     */
+    public function onReadable($stream, callable $func): void;
+
+    /**
+     * Cancel a callback of stream readable.
+     *
+     * @param resource $stream
+     * @return bool
+     */
+    public function offReadable($stream): bool;
+
+    /**
+     * Execute a callback when a stream resource becomes writable or is closed for writing.
+     *
+     * @param resource $stream
+     * @param callable(resource): void $func
+     * @return void
+     */
+    public function onWritable($stream, callable $func): void;
+
+    /**
+     * Cancel a callback of stream writable.
+     *
+     * @param resource $stream
+     * @return bool
+     */
+    public function offWritable($stream): bool;
+
+    /**
+     * Execute a callback when a signal is received.
+     *
+     * @param int $signal
+     * @param callable(int): void $func
+     * @return void
+     */
+    public function onSignal(int $signal, callable $func): void;
+
+    /**
+     * Cancel a callback of signal.
+     *
+     * @param int $signal
+     * @return bool
+     */
+    public function offSignal(int $signal): bool;
+
+    /**
+     * Delete all timer.
      *
      * @return void
      */
-    public function clearAllTimer();
+    public function deleteAllTimer(): void;
 
     /**
-     * Main loop.
+     * Run the event loop.
      *
      * @return void
      */
-    public function loop();
+    public function run(): void;
 
     /**
-     * Destroy loop.
+     * Stop event loop.
      *
-     * @return mixed
+     * @return void
      */
-    public function destroy();
+    public function stop(): void;
 
     /**
      * Get Timer count.
      *
-     * @return mixed
+     * @return int
      */
-    public function getTimerCount();
+    public function getTimerCount(): int;
+
+    /**
+     * Set error handler.
+     *
+     * @param callable(\Throwable): void $errorHandler
+     * @return void
+     */
+    public function setErrorHandler(callable $errorHandler): void;
 }

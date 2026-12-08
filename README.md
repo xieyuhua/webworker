@@ -28,7 +28,7 @@
 │   ├── Server/Webworker.php       # HTTP Worker: 请求->ThinkPHP->响应
 │   ├── Support/think/*            # ThinkPHP 桥接类(App/Request/Cookie/...)
 │   ├── Support/http/Response.php  # HTTP 响应(动态 cookie 下发)
-│   └── Runtime/                   # 内置异步引擎(原 Workerman 4.1 合并而来)
+│   └── Runtime/                   # 内置异步引擎(Workerman 5.2.4 合并而来)
 ├── bin/
 │   ├── build.php                  # 构建: 打包 phar + 拼接 micro.sfx
 │   ├── build.sh                   # 构建封装

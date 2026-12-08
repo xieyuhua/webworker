@@ -6,184 +6,233 @@
  * For full copyright and license information, please see the MIT-LICENSE.txt
  * Redistributions of files must retain the above copyright notice.
  *
- * @author  有个鬼<42765633@qq.com>
+ * @author  walkor<walkor@workerman.net>
  * @link    http://www.workerman.net/
  * @license http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Events;
 
-use ThinkWebworker\Bridge\Runtime\Worker;
-use \EvWatcher;
-
 /**
- * ev eventloop
+ * Ev eventloop
  */
-class Ev implements EventInterface
+final class Ev implements EventInterface
 {
     /**
-     * All listeners for read/write event.
+     * All listeners for read event.
      *
-     * @var array
+     * @var array<int, \EvIo>
      */
-    protected $_allEvents = array();
+    private array $readEvents = [];
+
+    /**
+     * All listeners for write event.
+     *
+     * @var array<int, \EvIo>
+     */
+    private array $writeEvents = [];
 
     /**
      * Event listeners of signal.
      *
-     * @var array
+     * @var array<int, \EvSignal>
      */
-    protected $_eventSignal = array();
+    private array $eventSignal = [];
 
     /**
      * All timer event listeners.
-     * [func, args, event, flag, time_interval]
      *
-     * @var array
+     * @var array<int, \EvTimer>
      */
-    protected $_eventTimer = array();
+    private array $eventTimer = [];
+
+    /**
+     * @var ?callable
+     */
+    private $errorHandler = null;
 
     /**
      * Timer id.
      *
      * @var int
      */
-    protected static $_timerId = 1;
+    private static int $timerId = 1;
 
     /**
-     * Add a timer.
      * {@inheritdoc}
      */
-    public function add($fd, $flag, $func, $args = null)
+    public function delay(float $delay, callable $func, array $args = []): int
     {
-        $callback = function ($event, $socket) use ($fd, $func) {
-            try {
-                \call_user_func($func, $fd);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
-            }
-        };
-        switch ($flag) {
-            case self::EV_SIGNAL:
-                $event                   = new \EvSignal($fd, $callback);
-                $this->_eventSignal[$fd] = $event;
-                return true;
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE:
-                $repeat                             = $flag === self::EV_TIMER_ONCE ? 0 : $fd;
-                $param                              = array($func, (array)$args, $flag, $fd, self::$_timerId);
-                $event                              = new \EvTimer($fd, $repeat, array($this, 'timerCallback'), $param);
-                $this->_eventTimer[self::$_timerId] = $event;
-                return self::$_timerId++;
-            default :
-                $fd_key                           = (int)$fd;
-                $real_flag                        = $flag === self::EV_READ ? \Ev::READ : \Ev::WRITE;
-                $event                            = new \EvIo($fd, $real_flag, $callback);
-                $this->_allEvents[$fd_key][$flag] = $event;
-                return true;
-        }
-
+        $timerId = self::$timerId;
+        $event = new \EvTimer($delay, 0, function () use ($func, $args, $timerId) {
+            unset($this->eventTimer[$timerId]);
+            $this->safeCall($func, $args);
+        });
+        $this->eventTimer[self::$timerId] = $event;
+        return self::$timerId++;
     }
 
     /**
-     * Remove a timer.
      * {@inheritdoc}
      */
-    public function del($fd, $flag)
+    public function offDelay(int $timerId): bool
     {
-        switch ($flag) {
-            case self::EV_READ:
-            case self::EV_WRITE:
-                $fd_key = (int)$fd;
-                if (isset($this->_allEvents[$fd_key][$flag])) {
-                    $this->_allEvents[$fd_key][$flag]->stop();
-                    unset($this->_allEvents[$fd_key][$flag]);
-                }
-                if (empty($this->_allEvents[$fd_key])) {
-                    unset($this->_allEvents[$fd_key]);
-                }
-                break;
-            case  self::EV_SIGNAL:
-                $fd_key = (int)$fd;
-                if (isset($this->_eventSignal[$fd_key])) {
-                    $this->_eventSignal[$fd_key]->stop();
-                    unset($this->_eventSignal[$fd_key]);
-                }
-                break;
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE:
-                if (isset($this->_eventTimer[$fd])) {
-                    $this->_eventTimer[$fd]->stop();
-                    unset($this->_eventTimer[$fd]);
-                }
-                break;
+        if (isset($this->eventTimer[$timerId])) {
+            $this->eventTimer[$timerId]->stop();
+            unset($this->eventTimer[$timerId]);
+            return true;
         }
-        return true;
+        return false;
     }
 
     /**
-     * Timer callback.
-     *
-     * @param EvWatcher $event
+     * {@inheritdoc}
      */
-    public function timerCallback(EvWatcher $event)
+    public function offRepeat(int $timerId): bool
     {
-        $param    = $event->data;
-        $timer_id = $param[4];
-        if ($param[2] === self::EV_TIMER_ONCE) {
-            $this->_eventTimer[$timer_id]->stop();
-            unset($this->_eventTimer[$timer_id]);
-        }
-        try {
-            \call_user_func_array($param[0], $param[1]);
-        } catch (\Exception $e) {
-            Worker::stopAll(250, $e);
-        } catch (\Error $e) {
-            Worker::stopAll(250, $e);
-        }
+        return $this->offDelay($timerId);
     }
 
     /**
-     * Remove all timers.
-     *
-     * @return void
+     * {@inheritdoc}
      */
-    public function clearAllTimer()
+    public function repeat(float $interval, callable $func, array $args = []): int
     {
-        foreach ($this->_eventTimer as $event) {
+        $event = new \EvTimer($interval, $interval, fn () => $this->safeCall($func, $args));
+        $this->eventTimer[self::$timerId] = $event;
+        return self::$timerId++;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onReadable($stream, callable $func): void
+    {
+        $fdKey = (int)$stream;
+        $event = new \EvIo($stream, \Ev::READ, fn () => $this->safeCall($func, [$stream]));
+        $this->readEvents[$fdKey] = $event;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offReadable($stream): bool
+    {
+        $fdKey = (int)$stream;
+        if (isset($this->readEvents[$fdKey])) {
+            $this->readEvents[$fdKey]->stop();
+            unset($this->readEvents[$fdKey]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onWritable($stream, callable $func): void
+    {
+        $fdKey = (int)$stream;
+        $event = new \EvIo($stream, \Ev::WRITE, fn () => $this->safeCall($func, [$stream]));
+        $this->writeEvents[$fdKey] = $event;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offWritable($stream): bool
+    {
+        $fdKey = (int)$stream;
+        if (isset($this->writeEvents[$fdKey])) {
+            $this->writeEvents[$fdKey]->stop();
+            unset($this->writeEvents[$fdKey]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onSignal(int $signal, callable $func): void
+    {
+        $event = new \EvSignal($signal, fn () => $this->safeCall($func, [$signal]));
+        $this->eventSignal[$signal] = $event;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offSignal(int $signal): bool
+    {
+        if (isset($this->eventSignal[$signal])) {
+            $this->eventSignal[$signal]->stop();
+            unset($this->eventSignal[$signal]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function deleteAllTimer(): void
+    {
+        foreach ($this->eventTimer as $event) {
             $event->stop();
         }
-        $this->_eventTimer = array();
+        $this->eventTimer = [];
     }
 
     /**
-     * Main loop.
-     *
-     * @see EventInterface::loop()
+     * {@inheritdoc}
      */
-    public function loop()
+    public function run(): void
     {
         \Ev::run();
     }
 
     /**
-     * Destroy loop.
-     *
-     * @return void
+     * {@inheritdoc}
      */
-    public function destroy()
+    public function stop(): void
     {
-        \Ev::stop(\Ev::BREAK_ALL);
+        \Ev::stop();
     }
 
     /**
-     * Get timer count.
-     *
-     * @return integer
+     * {@inheritdoc}
      */
-    public function getTimerCount()
+    public function getTimerCount(): int
     {
-        return \count($this->_eventTimer);
+        return count($this->eventTimer);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function setErrorHandler(callable $errorHandler): void
+    {
+        $this->errorHandler = $errorHandler;
+    }
+
+    /**
+     * @param callable $func
+     * @param array $args
+     * @return void
+     */
+    private function safeCall(callable $func, array $args = []): void
+    {
+        try {
+            $func(...$args);
+        } catch (\Throwable $e) {
+            if ($this->errorHandler === null) {
+                echo $e;
+            } else {
+                ($this->errorHandler)($e);
+            }
+        }
     }
 }

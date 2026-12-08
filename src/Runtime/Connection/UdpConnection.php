@@ -11,71 +11,78 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Connection;
+
+use JsonSerializable;
+use ThinkWebworker\Bridge\Runtime\Protocols\ProtocolInterface;
+use function stream_socket_get_name;
+use function stream_socket_sendto;
+use function strlen;
+use function strrchr;
+use function strrpos;
+use function substr;
+use function trim;
 
 /**
  * UdpConnection.
  */
-class UdpConnection extends ConnectionInterface
+class UdpConnection extends ConnectionInterface implements JsonSerializable
 {
     /**
-     * Application layer protocol.
-     * The format is like this Workerman\\Protocols\\Http.
+     * Max udp package size.
      *
-     * @var \ThinkWebworker\Bridge\Runtime\Protocols\ProtocolInterface
+     * @var int
      */
-    public $protocol = null;
+    public const MAX_UDP_PACKAGE_SIZE = 65535;
 
     /**
      * Transport layer protocol.
      *
      * @var string
      */
-    public $transport = 'udp';
+    public string $transport = 'udp';
 
     /**
-     * Udp socket.
-     *
-     * @var resource
+     * Whether the socket is connected (created via stream_socket_client).
+     * On BSD/macOS, sendto() on a connected UDP socket with a destination address
+     * returns EISCONN(-1). We must omit the address for connected sockets.
      */
-    protected $_socket = null;
+    protected bool $connected = false;
 
     /**
-     * Remote address.
-     *
-     * @var string
+     * @param resource|null $socket
      */
-    protected $_remoteAddress = '';
-
-    /**
-     * Construct.
-     *
-     * @param resource $socket
-     * @param string   $remote_address
-     */
-    public function __construct($socket, $remote_address)
+    public function __construct(
+        /** @var resource|null */ protected $socket,
+        protected string $remoteAddress)
     {
-        $this->_socket        = $socket;
-        $this->_remoteAddress = $remote_address;
+        if (is_resource($socket) && stream_socket_get_name($socket, true) !== false) {
+            $this->connected = true;
+        }
     }
 
     /**
      * Sends data on the connection.
      *
-     * @param string $send_buffer
-     * @param bool   $raw
-     * @return void|boolean
+     * @param mixed $sendBuffer
+     * @param bool $raw
+     * @return bool|null
      */
-    public function send($send_buffer, $raw = false)
+    public function send(mixed $sendBuffer, bool $raw = false): bool|null
     {
         if (false === $raw && $this->protocol) {
-            $parser      = $this->protocol;
-            $send_buffer = $parser::encode($send_buffer, $this);
-            if ($send_buffer === '') {
-                return;
+            $sendBuffer = $this->protocol::encode($sendBuffer, $this);
+            if ($sendBuffer === '') {
+                return null;
             }
         }
-        return \strlen($send_buffer) === \stream_socket_sendto($this->_socket, $send_buffer, 0, $this->isIpV6() ? '[' . $this->getRemoteIp() . ']:' . $this->getRemotePort() : $this->_remoteAddress);
+        if ($this->connected) {
+            return strlen($sendBuffer) === stream_socket_sendto($this->socket, $sendBuffer);
+        }
+        return strlen($sendBuffer) === stream_socket_sendto($this->socket, $sendBuffer, 0, $this->isIpV6() ? '[' . $this->getRemoteIp() . ']:' . $this->getRemotePort() : $this->remoteAddress);
     }
 
     /**
@@ -83,11 +90,11 @@ class UdpConnection extends ConnectionInterface
      *
      * @return string
      */
-    public function getRemoteIp()
+    public function getRemoteIp(): string
     {
-        $pos = \strrpos($this->_remoteAddress, ':');
+        $pos = strrpos($this->remoteAddress, ':');
         if ($pos) {
-            return \trim(\substr($this->_remoteAddress, 0, $pos), '[]');
+            return trim(substr($this->remoteAddress, 0, $pos), '[]');
         }
         return '';
     }
@@ -97,10 +104,10 @@ class UdpConnection extends ConnectionInterface
      *
      * @return int
      */
-    public function getRemotePort()
+    public function getRemotePort(): int
     {
-        if ($this->_remoteAddress) {
-            return (int)\substr(\strrchr($this->_remoteAddress, ':'), 1);
+        if ($this->remoteAddress) {
+            return (int)substr(strrchr($this->remoteAddress, ':'), 1);
         }
         return 0;
     }
@@ -110,9 +117,9 @@ class UdpConnection extends ConnectionInterface
      *
      * @return string
      */
-    public function getRemoteAddress()
+    public function getRemoteAddress(): string
     {
-        return $this->_remoteAddress;
+        return $this->remoteAddress;
     }
 
     /**
@@ -120,14 +127,14 @@ class UdpConnection extends ConnectionInterface
      *
      * @return string
      */
-    public function getLocalIp()
+    public function getLocalIp(): string
     {
         $address = $this->getLocalAddress();
-        $pos = \strrpos($address, ':');
+        $pos = strrpos($address, ':');
         if (!$pos) {
             return '';
         }
-        return \substr($address, 0, $pos);
+        return substr($address, 0, $pos);
     }
 
     /**
@@ -135,14 +142,14 @@ class UdpConnection extends ConnectionInterface
      *
      * @return int
      */
-    public function getLocalPort()
+    public function getLocalPort(): int
     {
         $address = $this->getLocalAddress();
-        $pos = \strrpos($address, ':');
+        $pos = strrpos($address, ':');
         if (!$pos) {
             return 0;
         }
-        return (int)\substr(\strrchr($address, ':'), 1);
+        return (int)substr(strrchr($address, ':'), 1);
     }
 
     /**
@@ -150,59 +157,90 @@ class UdpConnection extends ConnectionInterface
      *
      * @return string
      */
-    public function getLocalAddress()
+    public function getLocalAddress(): string
     {
-        return (string)@\stream_socket_get_name($this->_socket, false);
+        return is_resource($this->socket) ? (string)@stream_socket_get_name($this->socket, false) : '';
     }
 
-    /**
-     * Is ipv4.
-     *
-     * @return bool.
-     */
-    public function isIpV4()
-    {
-        if ($this->transport === 'unix') {
-            return false;
-        }
-        return \strpos($this->getRemoteIp(), ':') === false;
-    }
-
-    /**
-     * Is ipv6.
-     *
-     * @return bool.
-     */
-    public function isIpV6()
-    {
-        if ($this->transport === 'unix') {
-            return false;
-        }
-        return \strpos($this->getRemoteIp(), ':') !== false;
-    }
 
     /**
      * Close connection.
      *
      * @param mixed $data
-     * @param bool  $raw
-     * @return bool
+     * @param bool $raw
+     * @return void
      */
-    public function close($data = null, $raw = false)
+    public function close(mixed $data = null, bool $raw = false): void
     {
         if ($data !== null) {
             $this->send($data, $raw);
         }
-        return true;
+        if ($this->eventLoop) {
+            $this->eventLoop->offReadable($this->socket);
+        }
+        if (is_resource($this->socket)) {
+            @fclose($this->socket);
+        }
+        $this->socket = null;
+        $this->eventLoop = $this->errorHandler = null;
     }
-    
+
+    /**
+     * Is ipv4.
+     *
+     * return bool.
+     */
+    public function isIpV4(): bool
+    {
+        if ($this->transport === 'unix') {
+            return false;
+        }
+        return !str_contains($this->getRemoteIp(), ':');
+    }
+
+    /**
+     * Is ipv6.
+     *
+     * return bool.
+     */
+    public function isIpV6(): bool
+    {
+        if ($this->transport === 'unix') {
+            return false;
+        }
+        return str_contains($this->getRemoteIp(), ':');
+    }
+
     /**
      * Get the real socket.
      *
      * @return resource
      */
+    /**
+     * @return resource|null
+     */
     public function getSocket()
     {
-        return $this->_socket;
+        return $this->socket;
+    }
+
+    /**
+     * Get the json_encode information.
+     *
+     * @return array
+     */
+    public function jsonSerialize(): array
+    {
+        return [
+            'transport' => $this->transport,
+            'getRemoteIp' => $this->getRemoteIp(),
+            'remotePort' => $this->getRemotePort(),
+            'getRemoteAddress' => $this->getRemoteAddress(),
+            'getLocalIp' => $this->getLocalIp(),
+            'getLocalPort' => $this->getLocalPort(),
+            'getLocalAddress' => $this->getLocalAddress(),
+            'isIpV4' => $this->isIpV4(),
+            'isIpV6' => $this->isIpV6(),
+        ];
     }
 }

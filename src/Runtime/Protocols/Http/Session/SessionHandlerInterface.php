@@ -11,6 +11,9 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http\Session;
 
 interface SessionHandlerInterface
@@ -24,24 +27,24 @@ interface SessionHandlerInterface
      * </p>
      * @since 5.4.0
      */
-    public function close();
+    public function close(): bool;
 
     /**
      * Destroy a session
      * @link http://php.net/manual/en/sessionhandlerinterface.destroy.php
-     * @param string $session_id The session ID being destroyed.
+     * @param string $sessionId The session ID being destroyed.
      * @return bool <p>
      * The return value (usually TRUE on success, FALSE on failure).
      * Note this value is returned internally to PHP for processing.
      * </p>
      * @since 5.4.0
      */
-    public function destroy($session_id);
+    public function destroy(string $sessionId): bool;
 
     /**
      * Cleanup old sessions
      * @link http://php.net/manual/en/sessionhandlerinterface.gc.php
-     * @param int $maxlifetime <p>
+     * @param int $maxLifetime <p>
      * Sessions that have not updated for
      * the last maxlifetime seconds will be removed.
      * </p>
@@ -51,12 +54,12 @@ interface SessionHandlerInterface
      * </p>
      * @since 5.4.0
      */
-    public function gc($maxlifetime);
+    public function gc(int $maxLifetime): bool;
 
     /**
      * Initialize session
      * @link http://php.net/manual/en/sessionhandlerinterface.open.php
-     * @param string $save_path The path where to store/retrieve the session.
+     * @param string $savePath The path where to store/retrieve the session.
      * @param string $name The session name.
      * @return bool <p>
      * The return value (usually TRUE on success, FALSE on failure).
@@ -64,30 +67,30 @@ interface SessionHandlerInterface
      * </p>
      * @since 5.4.0
      */
-    public function open($save_path, $name);
+    public function open(string $savePath, string $name): bool;
 
 
     /**
      * Read session data
      * @link http://php.net/manual/en/sessionhandlerinterface.read.php
-     * @param string $session_id The session id to read data for.
-     * @return string <p>
+     * @param string $sessionId The session id to read data for.
+     * @return string|false <p>
      * Returns an encoded string of the read data.
-     * If nothing was read, it must return an empty string.
+     * If nothing was read, it must return false.
      * Note this value is returned internally to PHP for processing.
      * </p>
      * @since 5.4.0
      */
-    public function read($session_id);
+    public function read(string $sessionId): string|false;
 
     /**
      * Write session data
      * @link http://php.net/manual/en/sessionhandlerinterface.write.php
-     * @param string $session_id The session id.
-     * @param string $session_data <p>
+     * @param string $sessionId The session id.
+     * @param string $sessionData <p>
      * The encoded session data. This data is the
      * result of the PHP internally encoding
-     * the $_SESSION superglobal to a serialized
+     * the $SESSION superglobal to a serialized
      * string and passing it as this parameter.
      * Please note sessions use an alternative serialization method.
      * </p>
@@ -97,18 +100,18 @@ interface SessionHandlerInterface
      * </p>
      * @since 5.4.0
      */
-    public function write($session_id, $session_data);
+    public function write(string $sessionId, string $sessionData): bool;
 
     /**
-     * Update sesstion modify time.
-     * 
+     * Update session modify time.
+     *
      * @see https://www.php.net/manual/en/class.sessionupdatetimestamphandlerinterface.php
-     * 
-     * @param string $id Session id.
+     *
+     * @param string $sessionId
      * @param string $data Session Data.
-     * 
+     *
      * @return bool
      */
-    public function updateTimestamp($id, $data = "");
+    public function updateTimestamp(string $sessionId, string $data = ""): bool;
 
 }

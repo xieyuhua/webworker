@@ -11,38 +11,27 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http;
 
+use Stringable;
+
+use function dechex;
+use function strlen;
 
 /**
  * Class Chunk
- * @package Workerman\Protocols\Http
+ * @package ThinkWebworker\Bridge\Runtime\Protocols\Http
  */
-class Chunk
+class Chunk implements Stringable
 {
-    /**
-     * Chunk buffer.
-     *
-     * @var string
-     */
-    protected $_buffer = null;
 
-    /**
-     * Chunk constructor.
-     * @param string $buffer
-     */
-    public function __construct($buffer)
-    {
-        $this->_buffer = $buffer;
-    }
+    public function __construct(protected string $buffer) {}
 
-    /**
-     * __toString
-     *
-     * @return string
-     */
-    public function __toString()
+    public function __toString(): string
     {
-        return \dechex(\strlen($this->_buffer))."\r\n$this->_buffer\r\n";
+        return dechex(strlen($this->buffer)) . "\r\n$this->buffer\r\n";
     }
 }

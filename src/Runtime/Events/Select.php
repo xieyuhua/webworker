@@ -11,58 +11,86 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Events;
 
+use SplPriorityQueue;
 use Throwable;
-use ThinkWebworker\Bridge\Runtime\Worker;
+use function count;
+use function max;
+use function microtime;
+use function pcntl_signal;
+use function pcntl_signal_dispatch;
+use const DIRECTORY_SEPARATOR;
 
 /**
  * select eventloop
  */
-class Select implements EventInterface
+final class Select implements EventInterface
 {
+    /**
+     * Running.
+     *
+     * @var bool
+     */
+    private bool $running = true;
+
     /**
      * All listeners for read/write event.
      *
-     * @var array
+     * @var array<int, callable>
      */
-    public $_allEvents = array();
+    private array $readEvents = [];
+
+    /**
+     * All listeners for read/write event.
+     *
+     * @var array<int, callable>
+     */
+    private array $writeEvents = [];
+
+    /**
+     * @var array<int, callable>
+     */
+    private array $exceptEvents = [];
 
     /**
      * Event listeners of signal.
      *
-     * @var array
+     * @var array<int, callable>
      */
-    public $_signalEvents = array();
+    private array $signalEvents = [];
 
     /**
      * Fds waiting for read event.
      *
-     * @var array
+     * @var array<int, resource>
      */
-    protected $_readFds = array();
+    private array $readFds = [];
 
     /**
      * Fds waiting for write event.
      *
-     * @var array
+     * @var array<int, resource>
      */
-    protected $_writeFds = array();
+    private array $writeFds = [];
 
     /**
      * Fds waiting for except event.
      *
-     * @var array
+     * @var array<int, resource>
      */
-    protected $_exceptFds = array();
+    private array $exceptFds = [];
 
     /**
      * Timer scheduler.
      * {['data':timer_id, 'priority':run_timestamp], ..}
      *
-     * @var \SplPriorityQueue
+     * @var SplPriorityQueue
      */
-    protected $_scheduler = null;
+    private SplPriorityQueue $scheduler;
 
     /**
      * All timer event listeners.
@@ -70,139 +98,211 @@ class Select implements EventInterface
      *
      * @var array
      */
-    protected $_eventTimer = array();
+    private array $eventTimer = [];
 
     /**
      * Timer id.
      *
      * @var int
      */
-    protected $_timerId = 1;
+    private int $timerId = 1;
 
     /**
      * Select timeout.
      *
      * @var int
      */
-    protected $_selectTimeout = 100000000;
+    private int $selectTimeout = self::MAX_SELECT_TIMOUT_US;
 
     /**
-     * Paired socket channels
+     * Next run time of the timer.
      *
-     * @var array
+     * @var float
      */
-    protected $channel = array();
+    private float $nextTickTime = 0;
+
+    /**
+     * @var ?callable
+     */
+    private $errorHandler = null;
+
+    /**
+     * Select timeout.
+     *
+     * @var int
+     */
+    const MAX_SELECT_TIMOUT_US = 800000;
 
     /**
      * Construct.
      */
     public function __construct()
     {
-        // Init SplPriorityQueue.
-        $this->_scheduler = new \SplPriorityQueue();
-        $this->_scheduler->setExtractFlags(\SplPriorityQueue::EXTR_BOTH);
+        $this->scheduler = new SplPriorityQueue();
+        $this->scheduler->setExtractFlags(SplPriorityQueue::EXTR_BOTH);
     }
 
     /**
      * {@inheritdoc}
      */
-    public function add($fd, $flag, $func, $args = array())
+    public function delay(float $delay, callable $func, array $args = []): int
     {
-        switch ($flag) {
-            case self::EV_READ:
-            case self::EV_WRITE:
-                $count = $flag === self::EV_READ ? \count($this->_readFds) : \count($this->_writeFds);
-                if ($count >= 1024) {
-                    echo "Warning: system call select exceeded the maximum number of connections 1024, please install event/libevent extension for more connections.\n";
-                } else if (\DIRECTORY_SEPARATOR !== '/' && $count >= 256) {
-                    echo "Warning: system call select exceeded the maximum number of connections 256.\n";
-                }
-                $fd_key                           = (int)$fd;
-                $this->_allEvents[$fd_key][$flag] = array($func, $fd);
-                if ($flag === self::EV_READ) {
-                    $this->_readFds[$fd_key] = $fd;
-                } else {
-                    $this->_writeFds[$fd_key] = $fd;
-                }
-                break;
-            case self::EV_EXCEPT:
-                $fd_key = (int)$fd;
-                $this->_allEvents[$fd_key][$flag] = array($func, $fd);
-                $this->_exceptFds[$fd_key] = $fd;
-                break;
-            case self::EV_SIGNAL:
-                // Windows not support signal.
-                if(\DIRECTORY_SEPARATOR !== '/') {
-                    return false;
-                }
-                $fd_key                              = (int)$fd;
-                $this->_signalEvents[$fd_key][$flag] = array($func, $fd);
-                \pcntl_signal($fd, array($this, 'signalHandler'));
-                break;
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE:
-                $timer_id = $this->_timerId++;
-                $run_time = \microtime(true) + $fd;
-                $this->_scheduler->insert($timer_id, -$run_time);
-                $this->_eventTimer[$timer_id] = array($func, (array)$args, $flag, $fd);
-                $select_timeout = ($run_time - \microtime(true)) * 1000000;
-                $select_timeout = $select_timeout <= 0 ? 1 : $select_timeout;
-                if( $this->_selectTimeout > $select_timeout ){ 
-                    $this->_selectTimeout = (int) $select_timeout;   
-                }  
-                return $timer_id;
+        $timerId = $this->timerId++;
+        $runTime = microtime(true) + $delay;
+        $this->scheduler->insert($timerId, -$runTime);
+        $this->eventTimer[$timerId] = [$func, $args];
+        if ($this->nextTickTime == 0 || $this->nextTickTime > $runTime) {
+            $this->setNextTickTime($runTime);
         }
-
-        return true;
-    }
-
-    /**
-     * Signal handler.
-     *
-     * @param int $signal
-     */
-    public function signalHandler($signal)
-    {
-        \call_user_func_array($this->_signalEvents[$signal][self::EV_SIGNAL][0], array($signal));
+        return $timerId;
     }
 
     /**
      * {@inheritdoc}
      */
-    public function del($fd, $flag)
+    public function repeat(float $interval, callable $func, array $args = []): int
     {
-        $fd_key = (int)$fd;
-        switch ($flag) {
-            case self::EV_READ:
-                unset($this->_allEvents[$fd_key][$flag], $this->_readFds[$fd_key]);
-                if (empty($this->_allEvents[$fd_key])) {
-                    unset($this->_allEvents[$fd_key]);
-                }
-                return true;
-            case self::EV_WRITE:
-                unset($this->_allEvents[$fd_key][$flag], $this->_writeFds[$fd_key]);
-                if (empty($this->_allEvents[$fd_key])) {
-                    unset($this->_allEvents[$fd_key]);
-                }
-                return true;
-            case self::EV_EXCEPT:
-                unset($this->_allEvents[$fd_key][$flag], $this->_exceptFds[$fd_key]);
-                if(empty($this->_allEvents[$fd_key]))
-                {
-                    unset($this->_allEvents[$fd_key]);
-                }
-                return true;
-            case self::EV_SIGNAL:
-                if(\DIRECTORY_SEPARATOR !== '/') {
-                    return false;
-                }
-                unset($this->_signalEvents[$fd_key]);
-                \pcntl_signal($fd, SIG_IGN);
-                break;
-            case self::EV_TIMER:
-            case self::EV_TIMER_ONCE;
-                unset($this->_eventTimer[$fd_key]);
-                return true;
+        $timerId = $this->timerId++;
+        $runTime = microtime(true) + $interval;
+        $this->scheduler->insert($timerId, -$runTime);
+        $this->eventTimer[$timerId] = [$func, $args, $interval];
+        if ($this->nextTickTime == 0 || $this->nextTickTime > $runTime) {
+            $this->setNextTickTime($runTime);
+        }
+        return $timerId;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offDelay(int $timerId): bool
+    {
+        if (isset($this->eventTimer[$timerId])) {
+            unset($this->eventTimer[$timerId]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offRepeat(int $timerId): bool
+    {
+        return $this->offDelay($timerId);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onReadable($stream, callable $func): void
+    {
+        $count = count($this->readFds);
+        if ($count >= 1024) {
+            trigger_error("System call select exceeded the maximum number of connections 1024, please install event extension for more connections.", E_USER_WARNING);
+        } else if (DIRECTORY_SEPARATOR !== '/' && $count >= 256) {
+            trigger_error("System call select exceeded the maximum number of connections 256.", E_USER_WARNING);
+        }
+        $fdKey = (int)$stream;
+        $this->readEvents[$fdKey] = $func;
+        $this->readFds[$fdKey] = $stream;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offReadable($stream): bool
+    {
+        $fdKey = (int)$stream;
+        if (isset($this->readEvents[$fdKey])) {
+            unset($this->readEvents[$fdKey], $this->readFds[$fdKey]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onWritable($stream, callable $func): void
+    {
+        $count = count($this->writeFds);
+        if ($count >= 1024) {
+            trigger_error("System call select exceeded the maximum number of connections 1024, please install event/libevent extension for more connections.", E_USER_WARNING);
+        } else if (DIRECTORY_SEPARATOR !== '/' && $count >= 256) {
+            trigger_error("System call select exceeded the maximum number of connections 256.", E_USER_WARNING);
+        }
+        $fdKey = (int)$stream;
+        $this->writeEvents[$fdKey] = $func;
+        $this->writeFds[$fdKey] = $stream;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offWritable($stream): bool
+    {
+        $fdKey = (int)$stream;
+        if (isset($this->writeEvents[$fdKey])) {
+            unset($this->writeEvents[$fdKey], $this->writeFds[$fdKey]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * On except.
+     *
+     * @param resource $stream
+     * @param callable $func
+     */
+    public function onExcept($stream, callable $func): void
+    {
+        $fdKey = (int)$stream;
+        $this->exceptEvents[$fdKey] = $func;
+        $this->exceptFds[$fdKey] = $stream;
+    }
+
+    /**
+     * Off except.
+     *
+     * @param resource $stream
+     * @return bool
+     */
+    public function offExcept($stream): bool
+    {
+        $fdKey = (int)$stream;
+        if (isset($this->exceptEvents[$fdKey])) {
+            unset($this->exceptEvents[$fdKey], $this->exceptFds[$fdKey]);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function onSignal(int $signal, callable $func): void
+    {
+        if (!function_exists('pcntl_signal')) {
+            return;
+        }
+        $this->signalEvents[$signal] = $func;
+        pcntl_signal($signal, fn (...$args) => $this->safeCall($this->signalEvents[$signal], [$signal]));
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function offSignal(int $signal): bool
+    {
+        if (!function_exists('pcntl_signal')) {
+            return false;
+        }
+        pcntl_signal($signal, SIG_IGN);
+        if (isset($this->signalEvents[$signal])) {
+            unset($this->signalEvents[$signal]);
+            return true;
         }
         return false;
     }
@@ -212,146 +312,181 @@ class Select implements EventInterface
      *
      * @return void
      */
-    protected function tick()
+    protected function tick(): void
     {
-        $tasks_to_insert = [];
-        while (!$this->_scheduler->isEmpty()) {
-            $scheduler_data       = $this->_scheduler->top();
-            $timer_id             = $scheduler_data['data'];
-            $next_run_time        = -$scheduler_data['priority'];
-            $time_now             = \microtime(true);
-            $this->_selectTimeout = (int) (($next_run_time - $time_now) * 1000000);
-            if ($this->_selectTimeout <= 0) {
-                $this->_scheduler->extract();
+        $tasksToInsert = [];
+        while (!$this->scheduler->isEmpty()) {
+            $schedulerData = $this->scheduler->top();
+            $timerId = $schedulerData['data'];
+            $nextRunTime = -$schedulerData['priority'];
+            $timeNow = microtime(true);
+            $this->selectTimeout = (int)(($nextRunTime - $timeNow) * 1000000);
 
-                if (!isset($this->_eventTimer[$timer_id])) {
+            if ($this->selectTimeout <= 0) {
+                $this->scheduler->extract();
+
+                if (!isset($this->eventTimer[$timerId])) {
                     continue;
                 }
 
-                // [func, args, flag, timer_interval]
-                $task_data = $this->_eventTimer[$timer_id];
-                if ($task_data[2] === self::EV_TIMER) {
-                    $next_run_time = $time_now + $task_data[3];
-                    $tasks_to_insert[] = [$timer_id, -$next_run_time];
+                // [func, args, timer_interval]
+                $taskData = $this->eventTimer[$timerId];
+                if (isset($taskData[2])) {
+                    $nextRunTime = $timeNow + $taskData[2];
+                    $tasksToInsert[] = [$timerId, -$nextRunTime];
+                } else {
+                    unset($this->eventTimer[$timerId]);
                 }
-                try {
-                    \call_user_func_array($task_data[0], $task_data[1]);
-                } catch (Throwable $e) {
-                    Worker::stopAll(250, $e);
-                }
-                if (isset($this->_eventTimer[$timer_id]) && $task_data[2] === self::EV_TIMER_ONCE) {
-                    $this->del($timer_id, self::EV_TIMER_ONCE);
-                }
+                $this->safeCall($taskData[0], $taskData[1]);
             } else {
                 break;
             }
         }
-        foreach ($tasks_to_insert as $item) {
-            $this->_scheduler->insert($item[0], $item[1]);
+        foreach ($tasksToInsert as $item) {
+            $this->scheduler->insert($item[0], $item[1]);
         }
-        if (!$this->_scheduler->isEmpty()) {
-            $scheduler_data       = $this->_scheduler->top();
-            $next_run_time        = -$scheduler_data['priority'];
-            $time_now             = \microtime(true);
-            $this->_selectTimeout = \max((int) (($next_run_time - $time_now) * 1000000), 0);
+        if (!$this->scheduler->isEmpty()) {
+            $schedulerData = $this->scheduler->top();
+            $nextRunTime = -$schedulerData['priority'];
+            $this->setNextTickTime($nextRunTime);
             return;
         }
-        $this->_selectTimeout = 100000000;
+        $this->setNextTickTime(0);
+    }
+
+    /**
+     * Set next tick time.
+     *
+     * @param float $nextTickTime
+     * @return void
+     */
+    protected function setNextTickTime(float $nextTickTime): void
+    {
+        $this->nextTickTime = $nextTickTime;
+        if ($nextTickTime == 0) {
+            $this->selectTimeout = self::MAX_SELECT_TIMOUT_US;
+            return;
+        }
+        $this->selectTimeout = min(max((int)(($nextTickTime - microtime(true)) * 1000000), 0), self::MAX_SELECT_TIMOUT_US);
     }
 
     /**
      * {@inheritdoc}
      */
-    public function clearAllTimer()
+    public function deleteAllTimer(): void
     {
-        $this->_scheduler = new \SplPriorityQueue();
-        $this->_scheduler->setExtractFlags(\SplPriorityQueue::EXTR_BOTH);
-        $this->_eventTimer = array();
+        $this->scheduler = new SplPriorityQueue();
+        $this->scheduler->setExtractFlags(SplPriorityQueue::EXTR_BOTH);
+        $this->eventTimer = [];
     }
 
     /**
      * {@inheritdoc}
      */
-    public function loop()
+    public function run(): void
     {
-        while (1) {
-            if(\DIRECTORY_SEPARATOR === '/') {
-                // Calls signal handlers for pending signals
-                \pcntl_signal_dispatch();
-            }
-
-            $read   = $this->_readFds;
-            $write  = $this->_writeFds;
-            $except = $this->_exceptFds;
-            $ret    = false;
-
+        while ($this->running) {
+            $read = $this->readFds;
+            $write = $this->writeFds;
+            $except = $this->exceptFds;
             if ($read || $write || $except) {
                 // Waiting read/write/signal/timeout events.
                 try {
-                    $ret = @stream_select($read, $write, $except, 0, $this->_selectTimeout);
-                } catch (\Exception $e) {} catch (\Error $e) {}
-
+                    @stream_select($read, $write, $except, 0, $this->selectTimeout);
+                } catch (Throwable) {
+                    // do nothing
+                }
             } else {
-                $this->_selectTimeout >= 1 && usleep($this->_selectTimeout);
+                $this->selectTimeout >= 1 && usleep($this->selectTimeout);
             }
 
-            if (!$this->_scheduler->isEmpty()) {
-                $this->tick();
-            }
-
-            if (!$ret) {
-                continue;
-            }
-
-            if ($read) {
-                foreach ($read as $fd) {
-                    $fd_key = (int)$fd;
-                    if (isset($this->_allEvents[$fd_key][self::EV_READ])) {
-                        \call_user_func_array($this->_allEvents[$fd_key][self::EV_READ][0],
-                            array($this->_allEvents[$fd_key][self::EV_READ][1]));
-                    }
+            foreach ($read as $fd) {
+                $fdKey = (int)$fd;
+                if (isset($this->readEvents[$fdKey])) {
+                    $this->readEvents[$fdKey]($fd);
                 }
             }
 
-            if ($write) {
-                foreach ($write as $fd) {
-                    $fd_key = (int)$fd;
-                    if (isset($this->_allEvents[$fd_key][self::EV_WRITE])) {
-                        \call_user_func_array($this->_allEvents[$fd_key][self::EV_WRITE][0],
-                            array($this->_allEvents[$fd_key][self::EV_WRITE][1]));
-                    }
+            foreach ($write as $fd) {
+                $fdKey = (int)$fd;
+                if (isset($this->writeEvents[$fdKey])) {
+                    $this->writeEvents[$fdKey]($fd);
                 }
             }
 
-            if($except) {
-                foreach($except as $fd) {
-                    $fd_key = (int) $fd;
-                    if(isset($this->_allEvents[$fd_key][self::EV_EXCEPT])) {
-                        \call_user_func_array($this->_allEvents[$fd_key][self::EV_EXCEPT][0],
-                            array($this->_allEvents[$fd_key][self::EV_EXCEPT][1]));
-                    }
+            foreach ($except as $fd) {
+                $fdKey = (int)$fd;
+                if (isset($this->exceptEvents[$fdKey])) {
+                    $this->exceptEvents[$fdKey]($fd);
                 }
+            }
+
+            if ($this->nextTickTime > 0) {
+                if (microtime(true) >= $this->nextTickTime) {
+                    $this->tick();
+                } else {
+                    $this->selectTimeout = (int)(($this->nextTickTime - microtime(true)) * 1000000);
+                }
+            }
+
+            // The $this->signalEvents are empty under Windows, make sure not to call pcntl_signal_dispatch.
+            if ($this->signalEvents) {
+                // Calls signal handlers for pending signals
+                pcntl_signal_dispatch();
             }
         }
     }
 
     /**
-     * Destroy loop.
-     *
-     * @return void
+     * {@inheritdoc}
      */
-    public function destroy()
+    public function stop(): void
     {
-
+        $this->running = false;
+        $this->deleteAllTimer();
+        foreach ($this->signalEvents as $signal => $item) {
+            $this->offsignal($signal);
+        }
+        $this->readFds = [];
+        $this->writeFds = [];
+        $this->exceptFds = [];
+        $this->readEvents = [];
+        $this->writeEvents = [];
+        $this->exceptEvents = [];
+        $this->signalEvents = [];
     }
 
     /**
-     * Get timer count.
-     *
-     * @return integer
+     * {@inheritdoc}
      */
-    public function getTimerCount()
+    public function getTimerCount(): int
     {
-        return \count($this->_eventTimer);
+        return count($this->eventTimer);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function setErrorHandler(callable $errorHandler): void
+    {
+        $this->errorHandler = $errorHandler;
+    }
+
+    /**
+     * @param callable $func
+     * @param array $args
+     * @return void
+     */
+    private function safeCall(callable $func, array $args = []): void
+    {
+        try {
+            $func(...$args);
+        } catch (Throwable $e) {
+            if ($this->errorHandler === null) {
+                echo $e;
+            } else {
+                ($this->errorHandler)($e);
+            }
+        }
     }
 }

@@ -11,22 +11,49 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
-namespace ThinkWebworker\Bridge\Runtime;
-require_once __DIR__ . '/Lib/Constants.php';
 
-use ThinkWebworker\Bridge\Runtime\Events\EventInterface;
+declare(strict_types=1);
+
+namespace ThinkWebworker\Bridge\Runtime;
+
+use AllowDynamicProperties;
+use Exception;
+use RuntimeException;
+use stdClass;
+use Stringable;
+use Throwable;
 use ThinkWebworker\Bridge\Runtime\Connection\ConnectionInterface;
 use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
 use ThinkWebworker\Bridge\Runtime\Connection\UdpConnection;
-use ThinkWebworker\Bridge\Runtime\Lib\Timer;
+use ThinkWebworker\Bridge\Runtime\Coroutine;
+use ThinkWebworker\Bridge\Runtime\Coroutine\Context;
+use ThinkWebworker\Bridge\Runtime\Events\Event;
+use ThinkWebworker\Bridge\Runtime\Events\EventInterface;
+use ThinkWebworker\Bridge\Runtime\Events\Fiber;
 use ThinkWebworker\Bridge\Runtime\Events\Select;
-use \Exception;
+use ThinkWebworker\Bridge\Runtime\Events\Swoole;
+use ThinkWebworker\Bridge\Runtime\Events\Swow;
+use function defined;
+use function function_exists;
+use function is_resource;
+use function method_exists;
+use function restore_error_handler;
+use function set_error_handler;
+use function stream_socket_accept;
+use function stream_socket_recvfrom;
+use function substr;
+use function array_walk;
+use function get_class;
+use const DIRECTORY_SEPARATOR;
+use const PHP_SAPI;
+use const PHP_VERSION;
+use const STDOUT;
 
 /**
  * Worker class
  * A container for listening ports
  */
-#[\AllowDynamicProperties]
+#[AllowDynamicProperties]
 class Worker
 {
     /**
@@ -34,286 +61,332 @@ class Worker
      *
      * @var string
      */
-    const VERSION = '4.1.17';
+    final public const VERSION = '5.2.4';
+
+    /**
+     * Status initial.
+     *
+     * @var int
+     */
+    public const STATUS_INITIAL = 0;
 
     /**
      * Status starting.
      *
      * @var int
      */
-    const STATUS_STARTING = 1;
+    public const STATUS_STARTING = 1;
 
     /**
      * Status running.
      *
      * @var int
      */
-    const STATUS_RUNNING = 2;
+    public const STATUS_RUNNING = 2;
 
     /**
      * Status shutdown.
      *
      * @var int
      */
-    const STATUS_SHUTDOWN = 4;
+    public const STATUS_SHUTDOWN = 4;
 
     /**
      * Status reloading.
      *
      * @var int
      */
-    const STATUS_RELOADING = 8;
+    public const STATUS_RELOADING = 8;
 
     /**
      * Default backlog. Backlog is the maximum length of the queue of pending connections.
      *
      * @var int
      */
-    const DEFAULT_BACKLOG = 102400;
-
-    /**
-     * Max udp package size.
-     *
-     * @var int
-     */
-    const MAX_UDP_PACKAGE_SIZE = 65535;
+    public const DEFAULT_BACKLOG = 102400;
 
     /**
      * The safe distance for columns adjacent
      *
      * @var int
      */
-    const UI_SAFE_LENGTH = 4;
+    public const UI_SAFE_LENGTH = 4;
 
     /**
      * Worker id.
      *
      * @var int
      */
-    public $id = 0;
+    public int $id = 0;
 
     /**
      * Name of the worker processes.
      *
      * @var string
      */
-    public $name = 'none';
+    public string $name = 'none';
 
     /**
      * Number of worker processes.
      *
      * @var int
      */
-    public $count = 1;
+    public int $count = 1;
 
     /**
      * Unix user of processes, needs appropriate privileges (usually root).
      *
      * @var string
      */
-    public $user = '';
+    public string $user = '';
 
     /**
      * Unix group of processes, needs appropriate privileges (usually root).
      *
      * @var string
      */
-    public $group = '';
+    public string $group = '';
 
     /**
      * reloadable.
      *
      * @var bool
      */
-    public $reloadable = true;
+    public bool $reloadable = true;
 
     /**
      * reuse port.
      *
      * @var bool
      */
-    public $reusePort = false;
+    public bool $reusePort = false;
 
     /**
-     * Emitted when worker processes start.
+     * Emitted when worker processes is starting.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onWorkerStart = null;
 
     /**
      * Emitted when a socket connection is successfully established.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onConnect = null;
 
     /**
+     * Emitted before websocket handshake (Only works when protocol is ws).
+     *
+     * @var ?callable
+     */
+    public $onWebSocketConnect = null;
+
+    /**
+     * Emitted after websocket handshake (Only works when protocol is ws).
+     *
+     * @var ?callable
+     */
+    public $onWebSocketConnected = null;
+
+    /**
+     * Emitted when a websocket connection is closed by the peer (Only works when protocol is ws).
+     *
+     * @var ?callable
+     */
+    public $onWebSocketClose = null;
+
+    /**
+     * Emitted when a websocket ping frame is received (Only works when protocol is ws).
+     * Without a handler the ping is answered with a pong automatically.
+     *
+     * @var ?callable
+     */
+    public $onWebSocketPing = null;
+
+    /**
+     * Emitted when a websocket pong frame is received (Only works when protocol is ws).
+     *
+     * @var ?callable
+     */
+    public $onWebSocketPong = null;
+
+    /**
      * Emitted when data is received.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onMessage = null;
 
     /**
      * Emitted when the other end of the socket sends a FIN packet.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onClose = null;
 
     /**
      * Emitted when an error occurs with connection.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onError = null;
 
     /**
      * Emitted when the send buffer becomes full.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onBufferFull = null;
 
     /**
      * Emitted when the send buffer becomes empty.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onBufferDrain = null;
 
     /**
-     * Emitted when worker processes stopped.
+     * Emitted when worker processes has stopped.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onWorkerStop = null;
 
     /**
-     * Emitted when worker processes get reload signal.
+     * Emitted when worker processes receives reload signal.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onWorkerReload = null;
-
-    /**
-     * Emitted when worker processes exited.
-     *
-     * @var callable
-     */
-    public $onWorkerExit = null;
 
     /**
      * Transport layer protocol.
      *
      * @var string
      */
-    public $transport = 'tcp';
+    public string $transport = 'tcp';
 
     /**
      * Store all connections of clients.
      *
-     * @var array
+     * @internal Framework internal API
+     *
+     * @var TcpConnection[]
      */
-    public $connections = array();
+    public array $connections = [];
 
     /**
      * Application layer protocol.
      *
-     * @var string
+     * @var ?string
      */
-    public $protocol = null;
-
-    /**
-     * Root path for autoload.
-     *
-     * @var string
-     */
-    protected $_autoloadRootPath = '';
+    public ?string $protocol = null;
 
     /**
      * Pause accept new connections or not.
      *
      * @var bool
      */
-    protected $_pauseAccept = true;
+    protected ?bool $pauseAccept = null;
 
     /**
      * Is worker stopping ?
+     *
      * @var bool
      */
-    public $stopping = false;
+    public bool $stopping = false;
+
+    /**
+     * EventLoop class.
+     *
+     * @var ?string
+     */
+    public ?string $eventLoop = null;
 
     /**
      * Daemonize.
      *
      * @var bool
      */
-    public static $daemonize = false;
+    public static bool $daemonize = false;
+
+    /**
+     * Standard output stream
+     *
+     * @var resource
+     */
+    public static $outputStream;
 
     /**
      * Stdout file.
      *
      * @var string
      */
-    public static $stdoutFile = '/dev/null';
+    public static string $stdoutFile = '/dev/null';
 
     /**
      * The file to store master process PID.
      *
      * @var string
      */
-    public static $pidFile = '';
+    public static string $pidFile = '';
 
     /**
-     * The file used to store the master process status file.
+     * The file used to store the master process status.
      *
      * @var string
      */
-    public static $statusFile = '';
+    public static string $statusFile = '';
 
     /**
      * Log file.
      *
-     * @var mixed
+     * @var string
      */
-    public static $logFile = '';
+    public static string $logFile = '';
+
+    /**
+     * Log file maximum size in bytes, default 10M.
+     *
+     * @var int
+     */
+    public static int $logFileMaxSize = 10_485_760;
 
     /**
      * Global event loop.
      *
-     * @var EventInterface
+     * @var ?EventInterface
      */
-    public static $globalEvent = null;
+    public static ?EventInterface $globalEvent = null;
 
     /**
-     * Emitted when the master process get reload signal.
+     * Emitted when the master process gets a reload signal.
      *
-     * @var callable
+     * @var ?callable
      */
     public static $onMasterReload = null;
 
     /**
      * Emitted when the master process terminated.
      *
-     * @var callable
+     * @var ?callable
      */
     public static $onMasterStop = null;
 
     /**
-     * EventLoopClass
+     * Emitted when worker processes exited.
      *
-     * @var string
+     * @var ?callable
      */
-    public static $eventLoopClass = '';
+    public static $onWorkerExit = null;
 
     /**
-     * Process title
+     * EventLoopClass
      *
-     * @var string
+     * @var ?class-string<EventInterface>
      */
-    public static $processTitle = 'think-webworker';
+    public static ?string $eventLoopClass = null;
 
     /**
      * After sending the stop command to the child process stopTimeout seconds,
@@ -321,49 +394,54 @@ class Worker
      *
      * @var int
      */
-    public static $stopTimeout = 2;
+    public static int $stopTimeout = 2;
+
+    /**
+     * Command
+     *
+     * @var string
+     */
+    public static string $command = '';
 
     /**
      * The PID of master process.
      *
      * @var int
      */
-    protected static $_masterPid = 0;
+    protected static int $masterPid = 0;
 
     /**
      * Listening socket.
      *
-     * @var resource
+     * @var ?resource
      */
-    protected $_mainSocket = null;
+    protected $mainSocket = null;
 
     /**
      * Socket name. The format is like this http://0.0.0.0:80 .
      *
      * @var string
      */
-    protected $_socketName = '';
-
-    /** parse from _socketName avoid parse again in master or worker
-     * LocalSocket The format is like tcp://0.0.0.0:8080
-     * @var string
-     */
-
-    protected $_localSocket=null;
+    protected string $socketName = '';
 
     /**
      * Context of socket.
      *
      * @var resource
      */
-    protected $_context = null;
+    protected $socketContext = null;
+
+    /**
+     * @var stdClass
+     */
+    protected stdClass $context;
 
     /**
      * All worker instances.
      *
      * @var Worker[]
      */
-    protected static $_workers = array();
+    protected static array $workers = [];
 
     /**
      * All worker processes pid.
@@ -371,7 +449,7 @@ class Worker
      *
      * @var array
      */
-    protected static $_pidMap = array();
+    protected static array $pidMap = [];
 
     /**
      * All worker processes waiting for restart.
@@ -379,7 +457,7 @@ class Worker
      *
      * @var array
      */
-    protected static $_pidsToRestart = array();
+    protected static array $pidsToRestart = [];
 
     /**
      * Mapping from PID to worker process ID.
@@ -387,182 +465,169 @@ class Worker
      *
      * @var array
      */
-    protected static $_idMap = array();
+    protected static array $idMap = [];
 
     /**
      * Current status.
      *
      * @var int
      */
-    protected static $_status = self::STATUS_STARTING;
+    protected static int $status = self::STATUS_INITIAL;
 
     /**
-     * Maximum length of the worker names.
+     * UI data.
      *
-     * @var int
+     * @var array|int[]
      */
-    protected static $_maxWorkerNameLength = 12;
-
-    /**
-     * Maximum length of the socket names.
-     *
-     * @var int
-     */
-    protected static $_maxSocketNameLength = 12;
-
-    /**
-     * Maximum length of the process user names.
-     *
-     * @var int
-     */
-    protected static $_maxUserNameLength = 12;
-
-    /**
-     * Maximum length of the Proto names.
-     *
-     * @var int
-     */
-    protected static $_maxProtoNameLength = 4;
-
-    /**
-     * Maximum length of the Processes names.
-     *
-     * @var int
-     */
-    protected static $_maxProcessesNameLength = 9;
-
-    /**
-     * Maximum length of the Status names.
-     *
-     * @var int
-     */
-    protected static $_maxStatusNameLength = 1;
+    protected static array $uiLengthData = [];
 
     /**
      * The file to store status info of current worker process.
      *
      * @var string
      */
-    protected static $_statisticsFile = '';
+    protected static string $statisticsFile = '';
+
+    /**
+     * The file to store status info of connections.
+     *
+     * @var string
+     */
+    protected static string $connectionsFile = '';
 
     /**
      * Start file.
      *
      * @var string
      */
-    protected static $_startFile = '';
-
-    /**
-     * OS.
-     *
-     * @var string
-     */
-    protected static $_OS = \OS_TYPE_LINUX;
+    protected static string $startFile = '';
 
     /**
      * Processes for windows.
      *
      * @var array
      */
-    protected static $_processForWindows = array();
+    protected static array $processForWindows = [];
 
     /**
      * Status info of current worker process.
      *
      * @var array
      */
-    protected static $_globalStatistics = array(
-        'start_timestamp'  => 0,
-        'worker_exit_info' => array()
-    );
-
-    /**
-     * Available event loops.
-     *
-     * @var array
-     */
-    protected static $_availableEventLoops = array(
-        'event'    => '\ThinkWebworker\Bridge\Runtime\Events\Event',
-        'libevent' => '\ThinkWebworker\Bridge\Runtime\Events\Libevent',
-        'swoole'   => '\ThinkWebworker\Bridge\Runtime\Events\Swoole',
-    );
+    protected static array $globalStatistics = [
+        'start_timestamp' => 0,
+        'worker_exit_info' => []
+    ];
 
     /**
      * PHP built-in protocols.
      *
-     * @var array
+     * @var array<string, string>
      */
-    protected static $_builtinTransports = array(
-        'tcp'   => 'tcp',
-        'udp'   => 'udp',
-        'unix'  => 'unix',
-        'ssl'   => 'tcp'
-    );
+    public const BUILD_IN_TRANSPORTS = [
+        'tcp' => 'tcp',
+        'udp' => 'udp',
+        'unix' => 'unix',
+        'ssl' => 'tcp'
+    ];
 
     /**
      * PHP built-in error types.
      *
-     * @var array
+     * @var array<int, string>
      */
-    protected static $_errorType = array(
-        \E_ERROR             => 'E_ERROR',             // 1
-        \E_WARNING           => 'E_WARNING',           // 2
-        \E_PARSE             => 'E_PARSE',             // 4
-        \E_NOTICE            => 'E_NOTICE',            // 8
-        \E_CORE_ERROR        => 'E_CORE_ERROR',        // 16
-        \E_CORE_WARNING      => 'E_CORE_WARNING',      // 32
-        \E_COMPILE_ERROR     => 'E_COMPILE_ERROR',     // 64
-        \E_COMPILE_WARNING   => 'E_COMPILE_WARNING',   // 128
-        \E_USER_ERROR        => 'E_USER_ERROR',        // 256
-        \E_USER_WARNING      => 'E_USER_WARNING',      // 512
-        \E_USER_NOTICE       => 'E_USER_NOTICE',       // 1024
-        2048                 => 'E_STRICT',            // E_STRICT (PHP 8.4 起该常量已废弃, 用字面量避免自身触发弃用告警)
-        \E_RECOVERABLE_ERROR => 'E_RECOVERABLE_ERROR', // 4096
-        \E_DEPRECATED        => 'E_DEPRECATED',        // 8192
-        \E_USER_DEPRECATED   => 'E_USER_DEPRECATED'   // 16384
-    );
+    public const ERROR_TYPE = [
+        E_ERROR => 'E_ERROR',
+        E_WARNING => 'E_WARNING',
+        E_PARSE => 'E_PARSE',
+        E_NOTICE => 'E_NOTICE',
+        E_CORE_ERROR => 'E_CORE_ERROR',
+        E_CORE_WARNING => 'E_CORE_WARNING',
+        E_COMPILE_ERROR => 'E_COMPILE_ERROR',
+        E_COMPILE_WARNING => 'E_COMPILE_WARNING',
+        E_USER_ERROR => 'E_USER_ERROR',
+        E_USER_WARNING => 'E_USER_WARNING',
+        E_USER_NOTICE => 'E_USER_NOTICE',
+        E_RECOVERABLE_ERROR => 'E_RECOVERABLE_ERROR',
+        E_DEPRECATED => 'E_DEPRECATED',
+        E_USER_DEPRECATED => 'E_USER_DEPRECATED'
+    ];
 
     /**
      * Graceful stop or not.
      *
      * @var bool
      */
-    protected static $_gracefulStop = false;
-
-    /**
-     * Standard output stream
-     * @var resource
-     */
-    protected static $_outputStream = null;
+    protected static bool $gracefulStop = false;
 
     /**
      * If $outputStream support decorated
+     *
      * @var bool
      */
-    protected static $_outputDecorated = null;
+    protected static bool $outputDecorated;
 
-    protected static $liveVersionLength = null;
+    /**
+     * Worker object's id(unique identifier).
+     *
+     * @var ?int
+     */
+    protected ?int $workerId = null;
+
+    /**
+     * Constructor.
+     *
+     * @param string|null $socketName
+     * @param array $socketContext
+     */
+    public function __construct(?string $socketName = null, array $socketContext = [])
+    {
+        // Save all worker instances.
+        $this->workerId = spl_object_id($this);
+        $this->context = new stdClass();
+        static::$workers[$this->workerId] = $this;
+        static::$pidMap[$this->workerId] = [];
+
+        // Context for socket.
+        if ($socketName) {
+            $this->socketName = $socketName;
+            $socketContext['socket']['backlog'] ??= static::DEFAULT_BACKLOG;
+            $this->socketContext = stream_context_create($socketContext);
+        }
+
+        // Set an empty onMessage callback.
+        $this->onMessage = function () {
+            // Empty.
+        };
+
+    }
 
     /**
      * Run all worker instances.
      *
      * @return void
      */
-    public static function runAll()
+    public static function runAll(): void
     {
-        static::checkSapiEnv();
-        static::init();
-        static::parseCommand();
-        static::lock();
-        static::daemonize();
-        static::initWorkers();
-        static::installSignal();
-        static::saveMasterPid();
-        static::lock(\LOCK_UN);
-        static::displayUI();
-        static::forkWorkers();
-        static::resetStd();
-        static::monitorWorkers();
+        try {
+            static::checkSapiEnv();
+            static::initStdOut();
+            static::init();
+            static::parseCommand();
+            static::checkPortAvailable();
+            static::lock();
+            static::daemonize();
+            static::initWorkers();
+            static::installSignal();
+            static::saveMasterPid();
+            static::lock(LOCK_UN);
+            static::displayUI();
+            static::forkWorkers();
+            static::resetStd();
+            static::monitorWorkers();
+        } catch (Throwable $e) {
+            static::log($e);
+        }
     }
 
     /**
@@ -570,15 +635,101 @@ class Worker
      *
      * @return void
      */
-    protected static function checkSapiEnv()
+    protected static function checkSapiEnv(): void
     {
-        // Only for cli and micro.
-        if (!in_array(\PHP_SAPI, ['cli', 'micro'])) {
-            exit("Only run in command line mode \n");
+        // Only for cli, micro and embed.
+        if (!in_array(PHP_SAPI, ['cli', 'micro', 'embed'])) {
+            exit("Only run in command line mode" . PHP_EOL);
         }
-        if (\DIRECTORY_SEPARATOR === '\\') {
-            self::$_OS = \OS_TYPE_WINDOWS;
+        // Check pcntl and posix extension for unix.
+        if (DIRECTORY_SEPARATOR === '/') {
+            foreach (['pcntl', 'posix'] as $name) {
+                if (!extension_loaded($name)) {
+                    exit("Please install $name extension" . PHP_EOL);
+                }
+            }
         }
+        // Check disable functions.
+        $disabledFunctions = explode(',', ini_get('disable_functions'));
+        $disabledFunctions = array_map('trim', $disabledFunctions);
+        $functionsToCheck = [
+            'stream_socket_server',
+            'stream_socket_accept',
+            'stream_socket_client',
+            'pcntl_signal_dispatch',
+            'pcntl_signal',
+            'pcntl_alarm',
+            'pcntl_fork',
+            'pcntl_wait',
+            'posix_getuid',
+            'posix_getpwuid',
+            'posix_kill',
+            'posix_setsid',
+            'posix_getpid',
+            'posix_getpwnam',
+            'posix_getgrnam',
+            'posix_getgid',
+            'posix_setgid',
+            'posix_initgroups',
+            'posix_setuid',
+            'posix_isatty',
+            'proc_open',
+            'proc_get_status',
+            'proc_close',
+            'shell_exec',
+            'exec',
+            'putenv',
+            'getenv',
+        ];
+        $disabled = array_intersect($functionsToCheck, $disabledFunctions);
+        if (!empty($disabled)) {
+            $iniFilePath = (string)php_ini_loaded_file();
+            exit('Notice: '. implode(',', $disabled) . " are disabled by disable_functions. " . PHP_EOL
+                . "Please remove them from disable_functions in $iniFilePath" . PHP_EOL);
+        }
+    }
+
+    /**
+     * Init stdout.
+     *
+     * @return void
+     */
+    protected static function initStdOut(): void
+    {
+        $defaultStream = fn () => defined('STDOUT') ? STDOUT : (@fopen('php://stdout', 'w') ?: fopen('php://output', 'w'));
+        static::$outputStream ??= $defaultStream(); //@phpstan-ignore-line
+        if (!is_resource(self::$outputStream) || get_resource_type(self::$outputStream) !== 'stream') {
+            $type = get_debug_type(self::$outputStream);
+            static::$outputStream = $defaultStream();
+            throw new RuntimeException(sprintf('The $outputStream must to be a stream, %s given', $type));
+        }
+
+        static::$outputDecorated ??= self::hasColorSupport();
+    }
+
+    /**
+     * Borrowed from the symfony console
+     * @link https://github.com/symfony/console/blob/0d14a9f6d04d4ac38a8cea1171f4554e325dae92/Output/StreamOutput.php#L92
+     */
+    private static function hasColorSupport(): bool
+    {
+        // Follow https://no-color.org/
+        if (getenv('NO_COLOR') !== false) {
+            return false;
+        }
+
+        if (getenv('TERM_PROGRAM') === 'Hyper') {
+            return true;
+        }
+
+        if (DIRECTORY_SEPARATOR === '\\') {
+            return (function_exists('sapi_windows_vt100_support') && @sapi_windows_vt100_support(self::$outputStream))
+                || getenv('ANSICON') !== false
+                || getenv('ConEmuANSI') === 'ON'
+                || getenv('TERM') === 'xterm';
+        }
+
+        return stream_isatty(self::$outputStream);
     }
 
     /**
@@ -586,71 +737,125 @@ class Worker
      *
      * @return void
      */
-    protected static function init()
+    protected static function init(): void
     {
-        \set_error_handler(function($code, $msg, $file, $line){
-            Worker::safeEcho("$msg in file $file on line $line\n");
+        set_error_handler(static function (int $code, string $msg, string $file, int $line): bool {
+            // A custom handler is called even for diagnostics silenced with @, so honour the mask ourselves.
+            if (!(error_reporting() & $code)) {
+                return true;
+            }
+            static::safeEcho(sprintf("%s \"%s\" in file %s on line %d\n", static::getErrorType($code), $msg, $file, $line));
+            return true;
         });
 
+        // $_SERVER.
+        $_SERVER['SERVER_SOFTWARE'] = 'think-webworker/' . static::VERSION;
+        $_SERVER['SERVER_START_TIME'] = time();
+
         // Start file.
-        $backtrace        = \debug_backtrace();
-        static::$_startFile = $backtrace[\count($backtrace) - 1]['file'];
-
-
-        $unique_prefix = \str_replace('/', '_', static::$_startFile);
+        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+        static::$startFile = static::$startFile ?: end($backtrace)['file'];
+        $startFilePrefix = basename(static::$startFile);
+        $startFileDir = dirname(static::$startFile);
+        
+        // Compatible with older workerman versions for pid file.
+        if (empty(static::$pidFile)) {
+            $unique_prefix = \str_replace('/', '_', static::$startFile);
+            $file = __DIR__ . "/../../$unique_prefix.pid";
+            if (is_file($file)) {
+                static::$pidFile = $file;
+            }
+        }
 
         // Pid file.
-        if (empty(static::$pidFile)) {
-            static::$pidFile = __DIR__ . "/../$unique_prefix.pid";
-        }
+        static::$pidFile = static::$pidFile ?: sprintf('%s/workerman.%s.pid', $startFileDir, $startFilePrefix);
+
+        // Status file.
+        static::$statusFile = static::$statusFile ?: sprintf('%s/workerman.%s.status', $startFileDir, $startFilePrefix);
+        static::$statisticsFile = static::$statisticsFile ?: static::$statusFile;
+        static::$connectionsFile = static::$connectionsFile ?: static::$statusFile . '.connection';
 
         // Log file.
-        if (empty(static::$logFile)) {
-            static::$logFile = __DIR__ . '/../workerman.log';
-        }
-        $log_file = (string)static::$logFile;
-        if (!\is_file($log_file)) {
-            \touch($log_file);
-            \chmod($log_file, 0622);
+        static::$logFile = static::$logFile ?: sprintf('%s/workerman.log', $startFileDir);
+
+        if (static::$logFile !== '/dev/null' && !is_file(static::$logFile) && !str_contains(static::$logFile, '://')) {
+            // if /runtime/logs  default folder not exists
+            if (!is_dir(dirname(static::$logFile))) {
+                mkdir(dirname(static::$logFile), 0777, true);
+            }
+            touch(static::$logFile);
+            chmod(static::$logFile, 0644);
         }
 
         // State.
-        static::$_status = static::STATUS_STARTING;
+        static::$status = static::STATUS_STARTING;
+
+        // Init global event.
+        static::initGlobalEvent();
 
         // For statistics.
-        static::$_globalStatistics['start_timestamp'] = \time();
+        static::$globalStatistics['start_timestamp'] = time();
 
         // Process title.
-        static::setProcessTitle(static::$processTitle . ': master process  start_file=' . static::$_startFile);
+        static::setProcessTitle('WorkerMan: master process  start_file=' . static::$startFile);
 
         // Init data for worker id.
         static::initId();
 
         // Timer init.
         Timer::init();
+
+        restore_error_handler();
+    }
+
+    /**
+     * Init global event.
+     *
+     * @return void
+     */
+    protected static function initGlobalEvent(): void
+    {
+        if (static::$globalEvent !== null) {
+            static::$eventLoopClass = get_class(static::$globalEvent);
+            static::$globalEvent = null;
+            return;
+        }
+
+        if (!empty(static::$eventLoopClass)) {
+            if (!is_subclass_of(static::$eventLoopClass, EventInterface::class)) {
+                throw new RuntimeException(sprintf('%s::$eventLoopClass must implement %s', static::class, EventInterface::class));
+            }
+            return;
+        }
+
+        static::$eventLoopClass = match (true) {
+            extension_loaded('event') => Event::class,
+            default => Select::class,
+        };
     }
 
     /**
      * Lock.
      *
+     * @param int $flag
      * @return void
      */
-    protected static function lock($flag = \LOCK_EX)
+    protected static function lock(int $flag = LOCK_EX): void
     {
         static $fd;
-        if (\DIRECTORY_SEPARATOR !== '/') {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
-        $lock_file = static::$pidFile . '.lock';
-        $fd = $fd ?: \fopen($lock_file, 'a+');
+        $lockFile = static::$pidFile . '.lock';
+        $fd = $fd ?: fopen($lockFile, 'a+');
         if ($fd) {
             flock($fd, $flag);
-            if ($flag === \LOCK_UN) {
+            if ($flag === LOCK_UN) {
                 fclose($fd);
                 $fd = null;
                 clearstatcache();
-                if (\is_file($lock_file)) {
-                    unlink($lock_file);
+                if (is_file($lockFile)) {
+                    unlink($lockFile);
                 }
             }
         }
@@ -661,26 +866,13 @@ class Worker
      *
      * @return void
      */
-    protected static function initWorkers()
+    protected static function initWorkers(): void
     {
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
 
-        if (!empty(static::$statusFile)) {
-            static::$_statisticsFile = static::$statusFile;
-        } else {
-            // 兜底: 默认目录可能是只读的 phar 内部, 改用系统临时目录(便于以 phar 形式运行时仍能写统计)
-            $statistics_file = __DIR__ . '/../workerman-' . \posix_getpid() . '.status';
-            $statistics_dir  = \dirname($statistics_file);
-            if (\strpos($statistics_file, 'phar://') === 0 || !@\is_writable($statistics_dir)) {
-                static::$_statisticsFile = \rtrim(\sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'workerman-' . \posix_getpid() . '.status';
-            } else {
-                static::$_statisticsFile = $statistics_file;
-            }
-        }
-
-        foreach (static::$_workers as $worker) {
+        foreach (static::$workers as $worker) {
             // Worker name.
             if (empty($worker->name)) {
                 $worker->name = 'none';
@@ -690,131 +882,44 @@ class Worker
             if (empty($worker->user)) {
                 $worker->user = static::getCurrentUser();
             } else {
-                if (\posix_getuid() !== 0 && $worker->user !== static::getCurrentUser()) {
+                if (posix_getuid() !== 0 && $worker->user !== static::getCurrentUser()) {
                     static::log('Warning: You must have the root privileges to change uid and gid.');
                 }
             }
 
             // Socket name.
-            $worker->socket = $worker->getSocketName();
+            $worker->context->statusSocket = $worker->getSocketName();
+
+            // Event-loop name.
+            $eventLoopName = $worker->eventLoop ?: static::$eventLoopClass;
+            $worker->context->eventLoopName = strtolower(substr($eventLoopName, strrpos($eventLoopName, '\\') + 1));
 
             // Status name.
-            $worker->status = '<g> [OK] </g>';
+            $worker->context->statusState = '<g> [OK] </g>';
 
             // Get column mapping for UI
-            foreach(static::getUiColumns() as $column_name => $prop){
-                $prop_length = \strlen((string) static::getWorkerProperty($worker, $prop));
-                static::updateMaxNameLength($column_name, $prop_length);
+            foreach (static::getUiColumns() as $columnName => $prop) {
+                !isset($worker->$prop) && !isset($worker->context->$prop) && $worker->context->$prop = 'NNNN';
+                $propLength = strlen((string)($worker->$prop ?? $worker->context->$prop));
+                $key = 'max' . ucfirst(strtolower($columnName)) . 'NameLength';
+                static::$uiLengthData[$key] = max(static::$uiLengthData[$key] ?? 2 * static::UI_SAFE_LENGTH, $propLength);
             }
 
             // Listen.
             if (!$worker->reusePort) {
-                $worker->listen();
+                $worker->listen(false);
             }
         }
-    }
-
-    /**
-     * @param Worker $worker
-     * @param string $prop
-     * @return mixed
-     */
-    protected static function getWorkerProperty($worker, $prop)
-    {
-        switch ($prop) {
-            case 'transport':
-                return $worker->transport;
-            case 'user':
-                return $worker->user;
-            case 'name':
-                return $worker->name;
-            case 'socket':
-                return $worker->socket;
-            case 'count':
-                return $worker->count;
-            case 'status':
-                return $worker->status;
-        }
-        return null;
-    }
-
-    /**
-     * Update specified column name length
-     *
-     * @param string $column_name
-     * @param int $length
-     * @return void
-     */
-    protected static function updateMaxNameLength($column_name, $length)
-    {
-        switch ($column_name) {
-            case 'processes':
-                static::$_maxProcessesNameLength = max(static::$_maxProcessesNameLength, $length);
-                break;
-            case 'proto':
-                static::$_maxProtoNameLength = max(static::$_maxProtoNameLength, $length);
-                break;
-            case 'listen':
-            case 'socket':
-                static::$_maxSocketNameLength = max(static::$_maxSocketNameLength, $length);
-                break;
-            case 'status':
-                static::$_maxStatusNameLength = max(static::$_maxStatusNameLength, $length);
-                break;
-            case 'user':
-                static::$_maxUserNameLength = max(static::$_maxUserNameLength, $length);
-                break;
-            case 'worker':
-                static::$_maxWorkerNameLength = max(static::$_maxWorkerNameLength, $length);
-                break;
-        }
-    }
-
-    /**
-     * @param string $column_name
-     * @return int
-     */
-    protected static function getMaxNameLength($column_name)
-    {
-        switch ($column_name) {
-            case 'processes':
-                return static::$_maxProcessesNameLength;
-            case 'proto':
-                return static::$_maxProtoNameLength;
-            case 'listen':
-            case 'socket':
-                return static::$_maxSocketNameLength;
-            case 'status':
-                return static::$_maxStatusNameLength;
-            case 'user':
-                return static::$_maxUserNameLength;
-            case 'worker':
-                return static::$_maxWorkerNameLength;
-        }
-        return 0;
-    }
-
-    /**
-     * Reload all worker instances.
-     *
-     * @return void
-     */
-    public static function reloadAllWorkers()
-    {
-        static::init();
-        static::initWorkers();
-        static::displayUI();
-        static::$_status = static::STATUS_RELOADING;
     }
 
     /**
      * Get all worker instances.
      *
-     * @return array
+     * @return Worker[]
      */
-    public static function getAllWorkers()
+    public static function getAllWorkers(): array
     {
-        return static::$_workers;
+        return static::$workers;
     }
 
     /**
@@ -822,44 +927,47 @@ class Worker
      *
      * @return EventInterface
      */
-    public static function getEventLoop()
+    public static function getEventLoop(): EventInterface
     {
         return static::$globalEvent;
     }
 
     /**
      * Get main socket resource
+     *
      * @return resource
      */
-    public function getMainSocket(){
-        return $this->_mainSocket;
+    public function getMainSocket(): mixed
+    {
+        return $this->mainSocket;
     }
 
     /**
      * Init idMap.
-     * return void
+     *
+     * @return void
      */
-    protected static function initId()
+    protected static function initId(): void
     {
-        foreach (static::$_workers as $worker_id => $worker) {
-            $new_id_map = array();
-            $worker->count = $worker->count < 1 ? 1 : $worker->count;
-            for($key = 0; $key < $worker->count; $key++) {
-                $new_id_map[$key] = isset(static::$_idMap[$worker_id][$key]) ? static::$_idMap[$worker_id][$key] : 0;
+        foreach (static::$workers as $workerId => $worker) {
+            $newIdMap = [];
+            $worker->count = max($worker->count, 1);
+            for ($key = 0; $key < $worker->count; $key++) {
+                $newIdMap[$key] = static::$idMap[$workerId][$key] ?? 0;
             }
-            static::$_idMap[$worker_id] = $new_id_map;
+            static::$idMap[$workerId] = $newIdMap;
         }
     }
 
     /**
-     * Get unix user of current porcess.
+     * Get unix user of current process.
      *
      * @return string
      */
-    protected static function getCurrentUser()
+    protected static function getCurrentUser(): string
     {
-        $user_info = \posix_getpwuid(\posix_getuid());
-        return $user_info['name'] ?? 'unknown';
+        $userInfo = posix_getpwuid(posix_getuid());
+        return $userInfo['name'] ?? 'unknown';
     }
 
     /**
@@ -867,89 +975,99 @@ class Worker
      *
      * @return void
      */
-    protected static function displayUI()
+    protected static function displayUI(): void
     {
-        global $argv;
-        if (\in_array('-q', $argv)) {
+        $tmpArgv = static::getArgv();
+        if (in_array('-q', $tmpArgv)) {
             return;
         }
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+
+
+        $lineVersion = static::getVersionLine();
+        // For windows
+        if (DIRECTORY_SEPARATOR !== '/') {
             static::safeEcho("---------------------------------------------- THINK-WEBWORKER -----------------------------------------------\r\n");
-            static::safeEcho('Runtime version:'. static::VERSION. '          PHP version:'. \PHP_VERSION. "\r\n");
+            static::safeEcho($lineVersion);
             static::safeEcho("----------------------------------------------- WORKERS ------------------------------------------------\r\n");
             static::safeEcho("worker                                          listen                              processes   status\r\n");
             return;
         }
 
-        //show version
-        $line_version = 'Runtime version:' . static::VERSION . \str_pad('PHP version:', 22, ' ', \STR_PAD_LEFT) . \PHP_VERSION;
-        $line_version .= \str_pad('Event-Loop:', 22, ' ', \STR_PAD_LEFT) . static::getEventLoopName() . \PHP_EOL;
-        if (static::$liveVersionLength === null) {
-            static::$liveVersionLength = \strlen($line_version);
-        }
-        $total_length = static::getSingleLineTotalLength();
-        $line_one = '<n>' . \str_pad('<w> THINK-WEBWORKER </w>', $total_length + \strlen('<w></w>'), '-', \STR_PAD_BOTH) . '</n>'. \PHP_EOL;
-        $line_two = \str_pad('<w> WORKERS </w>' , $total_length  + \strlen('<w></w>'), '-', \STR_PAD_BOTH) . \PHP_EOL;
-        static::safeEcho($line_one . $line_version . $line_two);
+        // For unix
+        !defined('LINE_VERSION_LENGTH') && define('LINE_VERSION_LENGTH', strlen($lineVersion));
+        $totalLength = static::getSingleLineTotalLength();
+        $lineOne = '<n>' . str_pad('<w> THINK-WEBWORKER </w>', $totalLength + strlen('<w></w>'), '-', STR_PAD_BOTH) . '</n>' . PHP_EOL;
+        $lineTwo = str_pad('<w> WORKERS </w>', $totalLength + strlen('<w></w>'), '-', STR_PAD_BOTH) . PHP_EOL;
+        static::safeEcho($lineOne . $lineVersion . $lineTwo);
 
         //Show title
         $title = '';
-        foreach(static::getUiColumns() as $column_name => $prop){
-            $length = static::getMaxNameLength($column_name);
+        foreach (static::getUiColumns() as $columnName => $prop) {
+            $key = 'max' . ucfirst(strtolower($columnName)) . 'NameLength';
             //just keep compatible with listen name
-            $column_name === 'socket' && $column_name = 'listen';
-            $title.= "<w>{$column_name}</w>"  .  \str_pad('', $length + static::UI_SAFE_LENGTH - \strlen($column_name));
+            $columnName === 'socket' && $columnName = 'listen';
+            $title .= "<w>$columnName</w>" . str_pad('', static::getUiColumnLength($key) + static::UI_SAFE_LENGTH - strlen($columnName));
         }
-        $title && static::safeEcho($title . \PHP_EOL);
+        $title && static::safeEcho($title . PHP_EOL);
 
         //Show content
-        foreach (static::$_workers as $worker) {
+        foreach (static::$workers as $worker) {
             $content = '';
-            foreach(static::getUiColumns() as $column_name => $prop){
-                \preg_match_all("/(<n>|<\/n>|<w>|<\/w>|<g>|<\/g>)/is", (string) static::getWorkerProperty($worker, $prop), $matches);
-                $place_holder_length = !empty($matches) ? \strlen(\implode('', $matches[0])) : 0;
-                $content .= \str_pad((string) static::getWorkerProperty($worker, $prop), static::getMaxNameLength($column_name) + static::UI_SAFE_LENGTH + $place_holder_length);
+            foreach (static::getUiColumns() as $columnName => $prop) {
+                $propValue = (string)($worker->$prop ?? $worker->context->$prop);
+                $key = 'max' . ucfirst(strtolower($columnName)) . 'NameLength';
+                preg_match_all("/(<n>|<\/n>|<w>|<\/w>|<g>|<\/g>)/i", $propValue, $matches);
+                $placeHolderLength = !empty($matches[0]) ? strlen(implode('', $matches[0])) : 0;
+                $content .= str_pad($propValue, static::getUiColumnLength($key) + static::UI_SAFE_LENGTH + $placeHolderLength);
             }
-            $content && static::safeEcho($content . \PHP_EOL);
+            $content && static::safeEcho($content . PHP_EOL);
         }
 
         //Show last line
-        $line_last = \str_pad('', static::getSingleLineTotalLength(), '-') . \PHP_EOL;
-        !empty($content) && static::safeEcho($line_last);
+        $lineLast = str_pad('', static::getSingleLineTotalLength(), '-') . PHP_EOL;
+        !empty($content) && static::safeEcho($lineLast);
 
         if (static::$daemonize) {
-            $tmpArgv = $argv;
-            foreach ($tmpArgv as $index => $value) {
-                if ($value == '-d') {
-                    unset($tmpArgv[$index]);
-                } elseif ($value == 'start' || $value == 'restart') {
-                    $tmpArgv[$index] = 'stop';
-                }
-            }
-            static::safeEcho("Input \"php ".implode(' ', $tmpArgv)."\" to stop. Start success.\n\n");
+            static::safeEcho('Input "php ' . basename(static::$startFile) . ' stop" to stop. Start success.' . "\n\n");
+        } else if (!empty(static::$command)) {
+            static::safeEcho("Start success.\n"); // Workerman used as library
         } else {
             static::safeEcho("Press Ctrl+C to stop. Start success.\n");
         }
     }
 
     /**
+     * @return string
+     */
+    protected static function getVersionLine(): string
+    {
+        //Show version
+        $jitStatus = function_exists('opcache_get_status') && (opcache_get_status()['jit']['on'] ?? false) === true ? 'on' : 'off';
+        $version = str_pad('think-webworker/' . static::VERSION, 24);
+        $version .= str_pad('PHP/' . PHP_VERSION . ' (JIT ' . $jitStatus . ')', 30);
+        $version .= php_uname('s') . '/' . php_uname('r') . PHP_EOL;
+        return $version;
+    }
+
+    /**
      * Get UI columns to be shown in terminal
      *
-     * 1. $column_map: array('ui_column_name' => 'clas_property_name')
+     * 1. $columnMap: ['ui_column_name' => 'clas_property_name']
      * 2. Consider move into configuration in future
      *
      * @return array
      */
-    public static function getUiColumns()
+    public static function getUiColumns(): array
     {
-        return array(
-            'proto'     =>  'transport',
-            'user'      =>  'user',
-            'worker'    =>  'name',
-            'socket'    =>  'socket',
-            'processes' =>  'count',
-            'status'    =>  'status',
-        );
+        return [
+            'event-loop' => 'eventLoopName',
+            'proto' => 'transport',
+            'user' => 'user',
+            'worker' => 'name',
+            'socket' => 'statusSocket',
+            'count' => 'count',
+            'state' => 'statusState',
+        ];
     }
 
     /**
@@ -957,21 +1075,20 @@ class Worker
      *
      * @return int
      */
-    public static function getSingleLineTotalLength()
+    public static function getSingleLineTotalLength(): int
     {
-        $total_length = 0;
+        $totalLength = 0;
 
-        foreach(static::getUiColumns() as $column_name => $prop){
-            $total_length += static::getMaxNameLength($column_name) + static::UI_SAFE_LENGTH;
+        foreach (static::getUiColumns() as $columnName => $prop) {
+            $key = 'max' . ucfirst(strtolower($columnName)) . 'NameLength';
+            $totalLength += static::getUiColumnLength($key) + static::UI_SAFE_LENGTH;
         }
 
-        //keep beauty when show less colums
-        if (static::$liveVersionLength === null) {
-            static::$liveVersionLength = 0;
-        }
-        $total_length <= static::$liveVersionLength && $total_length = static::$liveVersionLength;
+        //Keep beauty when show less columns
+        !defined('LINE_VERSION_LENGTH') && define('LINE_VERSION_LENGTH', 0);
+        $totalLength <= LINE_VERSION_LENGTH && $totalLength = LINE_VERSION_LENGTH;
 
-        return $total_length;
+        return $totalLength;
     }
 
     /**
@@ -979,32 +1096,33 @@ class Worker
      *
      * @return void
      */
-    protected static function parseCommand()
+    protected static function parseCommand(): void
     {
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
-        global $argv;
+
         // Check argv;
-        $start_file = $argv[0];
+        $startFile = basename(static::$startFile);
         $usage = "Usage: php yourfile <command> [mode]\nCommands: \nstart\t\tStart worker in DEBUG mode.\n\t\tUse mode -d to start in DAEMON mode.\nstop\t\tStop worker.\n\t\tUse mode -g to stop gracefully.\nrestart\t\tRestart workers.\n\t\tUse mode -d to start in DAEMON mode.\n\t\tUse mode -g to stop gracefully.\nreload\t\tReload codes.\n\t\tUse mode -g to reload gracefully.\nstatus\t\tGet worker status.\n\t\tUse mode -d to show live status.\nconnections\tGet worker connections.\n";
-        $available_commands = array(
+        $availableCommands = [
             'start',
             'stop',
             'restart',
             'reload',
             'status',
             'connections',
-        );
-        $available_mode = array(
+        ];
+        $availableMode = [
             '-d',
             '-g'
-        );
+        ];
         $command = $mode = '';
-        foreach ($argv as $value) {
-            if (\in_array($value, $available_commands)) {
+        foreach (static::getArgv() as $value) {
+            if (!$command && in_array($value, $availableCommands)) {
                 $command = $value;
-            } elseif (\in_array($value, $available_mode)) {
+            }
+            if (!$mode && in_array($value, $availableMode)) {
                 $mode = $value;
             }
         }
@@ -1014,30 +1132,28 @@ class Worker
         }
 
         // Start command.
-        $mode_str = '';
+        $modeStr = '';
         if ($command === 'start') {
             if ($mode === '-d' || static::$daemonize) {
-                $mode_str = 'in DAEMON mode';
+                $modeStr = 'in DAEMON mode';
             } else {
-                $mode_str = 'in DEBUG mode';
+                $modeStr = 'in DEBUG mode';
             }
         }
-        static::log("think-webworker[$start_file] $command $mode_str");
+        static::log("think-webworker[$startFile] $command $modeStr");
 
         // Get master process PID.
-        $master_pid      = \is_file(static::$pidFile) ? (int)\file_get_contents(static::$pidFile) : 0;
+        $masterPid = is_file(static::$pidFile) ? (int)file_get_contents(static::$pidFile) : 0;
         // Master is still alive?
-        if (static::checkMasterIsAlive($master_pid)) {
+        if (static::checkMasterIsAlive($masterPid)) {
             if ($command === 'start') {
-                static::log("think-webworker[$start_file] already running");
+                static::log("think-webworker[$startFile] already running");
                 exit;
             }
         } elseif ($command !== 'start' && $command !== 'restart') {
-            static::log("think-webworker[$start_file] not run");
+            static::log("think-webworker[$startFile] not run");
             exit;
         }
-
-        $statistics_file =  static::$statusFile ? static::$statusFile : __DIR__ . "/../workerman-$master_pid.status";
 
         // execute command.
         switch ($command) {
@@ -1047,70 +1163,73 @@ class Worker
                 }
                 break;
             case 'status':
-                while (1) {
-                    if (\is_file($statistics_file)) {
-                        @\unlink($statistics_file);
+                // Delete status file on shutdown
+                register_shutdown_function(static function () {
+                    if (is_file(static::$statisticsFile)) {
+                        @unlink(static::$statisticsFile);
                     }
+                });
+                while (1) {
                     // Master process will send SIGIOT signal to all child processes.
-                    \posix_kill($master_pid, SIGIOT);
-                    // Sleep 1 second.
-                    \sleep(1);
+                    posix_kill($masterPid, SIGIOT);
+                    // Waiting a moment.
+                    sleep(1);
                     // Clear terminal.
                     if ($mode === '-d') {
                         static::safeEcho("\33[H\33[2J\33(B\33[m", true);
                     }
                     // Echo status data.
-                    static::safeEcho(static::formatStatusData($statistics_file));
+                    static::safeEcho(static::formatProcessStatusData());
                     if ($mode !== '-d') {
                         exit(0);
                     }
                     static::safeEcho("\nPress Ctrl+C to quit.\n\n");
                 }
-                exit(0);
             case 'connections':
-                if (\is_file($statistics_file) && \is_writable($statistics_file)) {
-                    \unlink($statistics_file);
-                }
+                // Delete status file on shutdown
+                register_shutdown_function(static function () {
+                    if (is_file(static::$connectionsFile)) {
+                        @unlink(static::$connectionsFile);
+                    }
+                });
                 // Master process will send SIGIO signal to all child processes.
-                \posix_kill($master_pid, SIGIO);
-                // Waiting amoment.
-                \usleep(500000);
-                // Display statisitcs data from a disk file.
-                if(\is_readable($statistics_file)) {
-                    \readfile($statistics_file);
-                }
+                posix_kill($masterPid, SIGIO);
+                // Waiting a moment.
+                usleep(500000);
+                // Display statistics data from a disk file.
+                static::safeEcho(static::formatConnectionStatusData());
                 exit(0);
             case 'restart':
             case 'stop':
                 if ($mode === '-g') {
-                    static::$_gracefulStop = true;
-                    $sig = \SIGQUIT;
-                    static::log("think-webworker[$start_file] is gracefully stopping ...");
+                    static::$gracefulStop = true;
+                    $sig = SIGQUIT;
+                    static::log("think-webworker[$startFile] is gracefully stopping ...");
                 } else {
-                    static::$_gracefulStop = false;
-                    $sig = \SIGINT;
-                    static::log("think-webworker[$start_file] is stopping ...");
+                    static::$gracefulStop = false;
+                    $sig = SIGINT;
+                    static::log("think-webworker[$startFile] is stopping ...");
                 }
                 // Send stop signal to master process.
-                $master_pid && \posix_kill($master_pid, $sig);
+                $masterPid && posix_kill($masterPid, $sig);
                 // Timeout.
-                $timeout    = static::$stopTimeout + 3;
-                $start_time = \time();
+                $timeout = static::$stopTimeout + 3;
+                $startTime = time();
                 // Check master process is still alive?
                 while (1) {
-                    $master_is_alive = $master_pid && \posix_kill((int) $master_pid, 0);
-                    if ($master_is_alive) {
+                    $masterIsAlive = $masterPid && posix_kill($masterPid, 0);
+                    if ($masterIsAlive) {
                         // Timeout?
-                        if (!static::$_gracefulStop && \time() - $start_time >= $timeout) {
-                            static::log("think-webworker[$start_file] stop fail");
+                        if (!static::getGracefulStop() && time() - $startTime >= $timeout) {
+                            static::log("think-webworker[$startFile] stop fail");
                             exit;
                         }
-                        // Waiting amoment.
-                        \usleep(10000);
+                        // Waiting a moment.
+                        usleep(10000);
                         continue;
                     }
                     // Stop success.
-                    static::log("think-webworker[$start_file] stop success");
+                    static::log("think-webworker[$startFile] stop success");
                     if ($command === 'stop') {
                         exit(0);
                     }
@@ -1121,142 +1240,141 @@ class Worker
                 }
                 break;
             case 'reload':
-                if($mode === '-g'){
-                    $sig = \SIGUSR2;
-                }else{
-                    $sig = \SIGUSR1;
+                if ($mode === '-g') {
+                    $sig = SIGUSR2;
+                } else {
+                    $sig = SIGUSR1;
                 }
-                \posix_kill($master_pid, $sig);
+                posix_kill($masterPid, $sig);
                 exit;
             default :
-                if (isset($command)) {
-                    static::safeEcho('Unknown command: ' . $command . "\n");
-                }
+                static::safeEcho('Unknown command: ' . $command . "\n");
                 exit($usage);
         }
     }
 
     /**
+     * Get argv.
+     *
+     * @return array
+     */
+    public static function getArgv(): array
+    {
+        global $argv;
+        return static::$command ? [...$argv, ...explode(' ', static::$command)] : $argv;
+    }
+
+    /**
      * Format status data.
      *
-     * @param $statistics_file
      * @return string
      */
-    protected static function formatStatusData($statistics_file)
+    protected static function formatProcessStatusData(): string
     {
-        static $total_request_cache = array();
-        if (!\is_readable($statistics_file)) {
+        static $totalRequestCache = [];
+        if (!is_readable(static::$statisticsFile)) {
             return '';
         }
-        $info = \file($statistics_file, \FILE_IGNORE_NEW_LINES);
+        $info = file(static::$statisticsFile, FILE_IGNORE_NEW_LINES);
         if (!$info) {
             return '';
         }
-        $status_str = '';
-        $current_total_request = array();
+        $statusStr = '';
+        $currentTotalRequest = [];
         $workerInfo = [];
         try {
             $workerInfo = unserialize($info[0], ['allowed_classes' => false]);
-        } catch (Throwable $exception) {}
+        } catch (Throwable) {
+            // do nothing
+        }
         if (!is_array($workerInfo)) {
             $workerInfo = [];
         }
-        \ksort($workerInfo, SORT_NUMERIC);
+        ksort($workerInfo, SORT_NUMERIC);
         unset($info[0]);
-        $data_waiting_sort = array();
-        $read_process_status = false;
-        $total_requests = 0;
-        $total_qps = 0;
-        $total_connections = 0;
-        $total_fails = 0;
-        $total_memory = 0;
-        $total_timers = 0;
-        $maxLen1 = static::$_maxSocketNameLength;
-        $maxLen2 = static::$_maxWorkerNameLength;
-        foreach($info as $key => $value) {
-            if (!$read_process_status) {
-                $status_str .= $value . "\n";
-                if (\preg_match('/^pid.*?memory.*?listening/', $value)) {
-                    $read_process_status = true;
+        $dataWaitingSort = [];
+        $readProcessStatus = false;
+        $totalRequests = 0;
+        $totalQps = 0;
+        $totalConnections = 0;
+        $totalFails = 0;
+        $totalMemory = 0;
+        $totalTimers = 0;
+        $maxLen1 = max(static::getUiColumnLength('maxSocketNameLength'), 2 * static::UI_SAFE_LENGTH);
+        $maxLen2 = max(static::getUiColumnLength('maxWorkerNameLength'), 2 * static::UI_SAFE_LENGTH);
+        foreach ($info as $value) {
+            if (!$readProcessStatus) {
+                $statusStr .= $value . "\n";
+                if (preg_match('/^pid.*?memory.*?listening/', $value)) {
+                    $readProcessStatus = true;
                 }
                 continue;
             }
-            if(\preg_match('/^[0-9]+/', $value, $pid_math)) {
-                $pid = $pid_math[0];
-                $data_waiting_sort[$pid] = $value;
-                if(\preg_match('/^\S+?\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?/', $value, $match)) {
-                    $total_memory += \intval(\str_ireplace('M','',$match[1]));
-                    $maxLen1 = \max($maxLen1,\strlen($match[2]));
-                    $maxLen2 = \max($maxLen2,\strlen($match[3]));
-                    $total_connections += \intval($match[4]);
-                    $total_fails += \intval($match[5]);
-                    $total_timers += \intval($match[6]);
-                    $current_total_request[$pid] = $match[7];
-                    $total_requests += \intval($match[7]);
+            if (preg_match('/^[0-9]+/', $value, $pidMath)) {
+                $pid = $pidMath[0];
+                $dataWaitingSort[$pid] = $value;
+                if (preg_match('/^\S+?\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?/', $value, $match)) {
+                    $totalMemory += (float)str_ireplace('M', '', $match[1]);
+                    $maxLen1 = max($maxLen1, strlen($match[2]));
+                    $maxLen2 = max($maxLen2, strlen($match[3]));
+                    $totalConnections += (int)$match[4];
+                    $totalFails += (int)$match[5];
+                    $totalTimers += (int)$match[6];
+                    $currentTotalRequest[$pid] = $match[7];
+                    $totalRequests += (int)$match[7];
                 }
             }
         }
-        foreach($workerInfo as $pid => $info) {
-            if (!isset($data_waiting_sort[$pid])) {
-                $status_str .= "$pid\t" . \str_pad('N/A', 7) . " "
-                    . \str_pad($info['listen'], static::$_maxSocketNameLength) . " "
-                    . \str_pad($info['name'], static::$_maxWorkerNameLength) . " "
-                    . \str_pad('N/A', 11) . " " . \str_pad('N/A', 9) . " "
-                    . \str_pad('N/A', 7) . " " . \str_pad('N/A', 13) . " N/A    [busy] \n";
+        foreach ($workerInfo as $pid => $info) {
+            if (!isset($dataWaitingSort[$pid])) {
+                $statusStr .= "$pid\t" . str_pad('N/A', 7) . " "
+                    . str_pad($info['listen'], $maxLen1) . " "
+                    . str_pad((string)$info['name'], $maxLen2) . " "
+                    . str_pad('N/A', 11) . " " . str_pad('N/A', 9) . " "
+                    . str_pad('N/A', 7) . " " . str_pad('N/A', 13) . " N/A    [busy] \n";
                 continue;
             }
-            //$qps = isset($total_request_cache[$pid]) ? $current_total_request[$pid]
-            if (!isset($total_request_cache[$pid]) || !isset($current_total_request[$pid])) {
+            //$qps = isset($totalRequestCache[$pid]) ? $currentTotalRequest[$pid]
+            if (!isset($totalRequestCache[$pid], $currentTotalRequest[$pid])) {
                 $qps = 0;
             } else {
-                $qps = $current_total_request[$pid] - $total_request_cache[$pid];
-                $total_qps += $qps;
+                $qps = $currentTotalRequest[$pid] - $totalRequestCache[$pid];
+                $totalQps += $qps;
             }
-            $status_str .= $data_waiting_sort[$pid]. " " . \str_pad($qps, 6) ." [idle]\n";
+            $statusStr .= $dataWaitingSort[$pid] . " " . str_pad((string)$qps, 6) . " [idle]\n";
         }
-        $total_request_cache = $current_total_request;
-        $status_str .= "----------------------------------------------PROCESS STATUS---------------------------------------------------\n";
-        $status_str .= "Summary\t" . \str_pad($total_memory.'M', 7) . " "
-            . \str_pad('-', $maxLen1) . " "
-            . \str_pad('-', $maxLen2) . " "
-            . \str_pad($total_connections, 11) . " " . \str_pad($total_fails, 9) . " "
-            . \str_pad($total_timers, 7) . " " . \str_pad($total_requests, 13) . " "
-            . \str_pad($total_qps,6)." [Summary] \n";
-        return $status_str;
+        $totalRequestCache = $currentTotalRequest;
+        $statusStr .= "---------------------------------------------------PROCESS STATUS--------------------------------------------------------\n";
+        $statusStr .= "Summary\t" . str_pad($totalMemory . 'M', 7) . " "
+            . str_pad('-', $maxLen1) . " "
+            . str_pad('-', $maxLen2) . " "
+            . str_pad((string)$totalConnections, 11) . " " . str_pad((string)$totalFails, 9) . " "
+            . str_pad((string)$totalTimers, 7) . " " . str_pad((string)$totalRequests, 13) . " "
+            . str_pad((string)$totalQps, 6) . " [Summary] \n";
+        return $statusStr;
     }
 
+    protected static function formatConnectionStatusData(): string
+    {
+        return file_get_contents(static::$connectionsFile);
+    }
 
     /**
      * Install signal handler.
      *
      * @return void
      */
-    protected static function installSignal()
+    protected static function installSignal(): void
     {
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
-        $signalHandler = '\ThinkWebworker\Bridge\Runtime\Worker::signalHandler';
-        // stop
-        \pcntl_signal(\SIGINT, $signalHandler, false);
-        // stop
-        \pcntl_signal(\SIGTERM, $signalHandler, false);
-        // stop
-        \pcntl_signal(\SIGHUP, $signalHandler, false);
-        // stop
-        \pcntl_signal(\SIGTSTP, $signalHandler, false);
-        // graceful stop
-        \pcntl_signal(\SIGQUIT, $signalHandler, false);
-        // reload
-        \pcntl_signal(\SIGUSR1, $signalHandler, false);
-        // graceful reload
-        \pcntl_signal(\SIGUSR2, $signalHandler, false);
-        // status
-        \pcntl_signal(\SIGIOT, $signalHandler, false);
-        // connection status
-        \pcntl_signal(\SIGIO, $signalHandler, false);
+        $signals = [SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGQUIT, SIGUSR1, SIGUSR2, SIGIOT, SIGIO];
+        foreach ($signals as $signal) {
+            pcntl_signal($signal, static::signalHandler(...), false);
+        }
         // ignore
-        \pcntl_signal(\SIGPIPE, \SIG_IGN, false);
+        pcntl_signal(SIGPIPE, SIG_IGN, false);
     }
 
     /**
@@ -1264,210 +1382,168 @@ class Worker
      *
      * @return void
      */
-    protected static function reinstallSignal()
+    protected static function reinstallSignal(): void
     {
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
-        $signalHandler = '\ThinkWebworker\Bridge\Runtime\Worker::signalHandler';
-        // uninstall stop signal handler
-        \pcntl_signal(\SIGINT, \SIG_IGN, false);
-        // uninstall stop signal handler
-        \pcntl_signal(\SIGTERM, \SIG_IGN, false);
-        // uninstall stop signal handler
-        \pcntl_signal(\SIGHUP, \SIG_IGN, false);
-        // uninstall stop signal handler
-        \pcntl_signal(\SIGTSTP, \SIG_IGN, false);
-        // uninstall graceful stop signal handler
-        \pcntl_signal(\SIGQUIT, \SIG_IGN, false);
-        // uninstall reload signal handler
-        \pcntl_signal(\SIGUSR1, \SIG_IGN, false);
-        // uninstall graceful reload signal handler
-        \pcntl_signal(\SIGUSR2, \SIG_IGN, false);
-        // uninstall status signal handler
-        \pcntl_signal(\SIGIOT, \SIG_IGN, false);
-        // uninstall connections status signal handler
-        \pcntl_signal(\SIGIO, \SIG_IGN, false);
-        // reinstall stop signal handler
-        static::$globalEvent->add(\SIGINT, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall graceful stop signal handler
-        static::$globalEvent->add(\SIGQUIT, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall graceful stop signal handler
-        static::$globalEvent->add(\SIGHUP, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall graceful stop signal handler
-        static::$globalEvent->add(\SIGTSTP, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall reload signal handler
-        static::$globalEvent->add(\SIGUSR1, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall graceful reload signal handler
-        static::$globalEvent->add(\SIGUSR2, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall status signal handler
-        static::$globalEvent->add(\SIGIOT, EventInterface::EV_SIGNAL, $signalHandler);
-        // reinstall connection status signal handler
-        static::$globalEvent->add(\SIGIO, EventInterface::EV_SIGNAL, $signalHandler);
+        $signals = [SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGQUIT, SIGUSR1, SIGUSR2, SIGIOT, SIGIO];
+        foreach ($signals as $signal) {
+            // Rewrite master process signal.
+            static::$globalEvent->onSignal($signal, static::signalHandler(...));
+        }
     }
 
     /**
      * Signal handler.
      *
      * @param int $signal
+     * @param mixed ...$args
      */
-    public static function signalHandler($signal)
+    public static function signalHandler(int $signal, mixed ...$args): void
     {
         switch ($signal) {
             // Stop.
-            case \SIGINT:
-            case \SIGTERM:
-            case \SIGHUP:
-            case \SIGTSTP:
-                static::$_gracefulStop = false;
-                static::stopAll();
+            case SIGINT:
+            case SIGTERM:
+            case SIGHUP:
+            case SIGTSTP:
+                static::$gracefulStop = false;
+                static::stopAll(0, 'received signal ' . static::getSignalName($signal));
                 break;
             // Graceful stop.
-            case \SIGQUIT:
-                static::$_gracefulStop = true;
-                static::stopAll();
+            case SIGQUIT:
+                static::$gracefulStop = true;
+                static::stopAll(0, 'received signal ' . static::getSignalName($signal));
                 break;
             // Reload.
-            case \SIGUSR2:
-            case \SIGUSR1:
-                if (static::$_status === static::STATUS_SHUTDOWN || static::$_status === static::STATUS_RELOADING) {
+            case SIGUSR2:
+            case SIGUSR1:
+                if (static::$status === static::STATUS_RELOADING || static::$status === static::STATUS_SHUTDOWN) {
                     return;
                 }
-                static::$_gracefulStop = $signal === \SIGUSR2;
-                static::$_pidsToRestart = static::getAllWorkerPids();
+                static::$gracefulStop = $signal === SIGUSR2;
+                static::$pidsToRestart = static::getAllWorkerPids();
                 static::reload();
                 break;
             // Show status.
-            case \SIGIOT:
+            case SIGIOT:
                 static::writeStatisticsToStatusFile();
                 break;
             // Show connection status.
-            case \SIGIO:
+            case SIGIO:
                 static::writeConnectionsStatisticsToStatusFile();
                 break;
         }
     }
 
     /**
-     * Run as daemon mode.
+     * Get signal name.
      *
-     * @throws Exception
+     * @param int $signal
+     * @return string
      */
-    protected static function daemonize()
+    protected static function getSignalName(int $signal): string
     {
-        if (!static::$daemonize || static::$_OS !== \OS_TYPE_LINUX) {
+        return match ($signal) {
+            SIGINT => 'SIGINT',
+            SIGTERM => 'SIGTERM',
+            SIGHUP => 'SIGHUP',
+            SIGTSTP => 'SIGTSTP',
+            SIGQUIT => 'SIGQUIT',
+            SIGUSR1 => 'SIGUSR1',
+            SIGUSR2 => 'SIGUSR2',
+            SIGIOT => 'SIGIOT',
+            SIGIO => 'SIGIO',
+            default => $signal,
+        };
+    }
+
+    /**
+     * Run as daemon mode.
+     */
+    protected static function daemonize(): void
+    {
+        if (!static::$daemonize || DIRECTORY_SEPARATOR !== '/') {
             return;
         }
-        \umask(0);
-        $pid = \pcntl_fork();
+        umask(0);
+        $pid = pcntl_fork();
         if (-1 === $pid) {
-            throw new Exception('Fork fail');
+            throw new RuntimeException('Fork fail');
         } elseif ($pid > 0) {
             exit(0);
         }
-        if (-1 === \posix_setsid()) {
-            throw new Exception("Setsid fail");
+        if (-1 === posix_setsid()) {
+            throw new RuntimeException("Setsid fail");
         }
         // Fork again avoid SVR4 system regain the control of terminal.
-        $pid = \pcntl_fork();
+        $pid = pcntl_fork();
         if (-1 === $pid) {
-            throw new Exception("Fork fail");
+            throw new RuntimeException("Fork fail");
         } elseif (0 !== $pid) {
             exit(0);
         }
     }
 
     /**
-     * Redirect standard input and output.
+     * Redirect standard output to stdoutFile.
      *
-     * @throws Exception
+     * @return void
      */
-    public static function resetStd()
+    public static function resetStd(): void
     {
-        if (!static::$daemonize || \DIRECTORY_SEPARATOR !== '/') {
-            return;
-        }
-        global $STDOUT, $STDERR;
-        $handle = \fopen(static::$stdoutFile, "a");
-        if ($handle) {
-            unset($handle);
-            \set_error_handler(function(){});
-            if ($STDOUT) {
-                \fclose($STDOUT);
-            }
-            if ($STDERR) {
-                \fclose($STDERR);
-            }
-            if (\is_resource(\STDOUT)) {
-                \fclose(\STDOUT);
-            }
-            if (\is_resource(\STDERR)) {
-                \fclose(\STDERR);
-            }
-            $STDOUT = \fopen(static::$stdoutFile, "a");
-            $STDERR = \fopen(static::$stdoutFile, "a");
-            // Fix standard output cannot redirect of PHP 8.1.8's bug
-            if (\function_exists('posix_isatty') && \posix_isatty(2)) {
-                \ob_start(function ($string) {
-                    \file_put_contents(static::$stdoutFile, $string, FILE_APPEND);
-                }, 1);
-            }
-            // change output stream
-            static::$_outputStream = null;
-            static::outputStream($STDOUT);
-            \restore_error_handler();
+        if (!static::$daemonize || DIRECTORY_SEPARATOR !== '/') {
             return;
         }
 
-        throw new Exception('Can not open stdoutFile ' . static::$stdoutFile);
+        if (defined('STDOUT') && is_resource(STDOUT) && get_resource_type(STDOUT) === 'stream') {
+            try {
+                @fclose(STDOUT);
+            } catch (Throwable) {}
+        }
+
+        if (defined('STDERR') && is_resource(STDERR) && get_resource_type(STDERR) === 'stream') {
+            try {
+                @fclose(STDERR);
+            } catch (Throwable) {}
+        }
+
+        if (is_resource(static::$outputStream) && get_resource_type(static::$outputStream) === 'stream') {
+            try {
+                @fclose(static::$outputStream);
+            } catch (Throwable) {}
+        }
+
+        set_error_handler(static fn (...$args): bool => true);
+        $stdOutStream = fopen(static::$stdoutFile, 'a');
+        restore_error_handler();
+
+        if ($stdOutStream !== false) {
+            static::$outputStream = $stdOutStream;
+        }
+
+        // Fix standard output cannot redirect of PHP 8.1.8's bug
+        if (function_exists('posix_isatty') && posix_isatty(2)) {
+            ob_start(function (string $string, ...$args) {
+                file_put_contents(static::$stdoutFile, $string, FILE_APPEND);
+            }, 1);
+        }
     }
 
     /**
      * Save pid.
-     *
-     * @throws Exception
      */
-    protected static function saveMasterPid()
+    protected static function saveMasterPid(): void
     {
-        if (static::$_OS !== \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR !== '/') {
             return;
         }
 
-        static::$_masterPid = \posix_getpid();
-        if (false === \file_put_contents(static::$pidFile, static::$_masterPid)) {
-            throw new Exception('can not save pid to ' . static::$pidFile);
+        static::$masterPid = posix_getpid();
+        if (false === file_put_contents(static::$pidFile, static::$masterPid)) {
+            throw new RuntimeException('can not save pid to ' . static::$pidFile);
         }
-    }
-
-    /**
-     * Get event loop name.
-     *
-     * @return string
-     */
-    protected static function getEventLoopName()
-    {
-        if (static::$eventLoopClass) {
-            return static::$eventLoopClass;
-        }
-
-        if (!\class_exists('\Swoole\Event', false)) {
-            unset(static::$_availableEventLoops['swoole']);
-        }
-
-        $loop_name = '';
-        foreach (static::$_availableEventLoops as $name=>$class) {
-            if (\extension_loaded($name)) {
-                $loop_name = $name;
-                break;
-            }
-        }
-
-        if ($loop_name) {
-            static::$eventLoopClass = static::$_availableEventLoops[$loop_name];
-        } else {
-            static::$eventLoopClass =  '\ThinkWebworker\Bridge\Runtime\Events\Select';
-        }
-        return static::$eventLoopClass;
     }
 
     /**
@@ -1475,15 +1551,15 @@ class Worker
      *
      * @return array
      */
-    protected static function getAllWorkerPids()
+    protected static function getAllWorkerPids(): array
     {
-        $pid_array = array();
-        foreach (static::$_pidMap as $worker_pid_array) {
-            foreach ($worker_pid_array as $worker_pid) {
-                $pid_array[$worker_pid] = $worker_pid;
+        $pidArray = [];
+        foreach (static::$pidMap as $workerPidArray) {
+            foreach ($workerPidArray as $workerPid) {
+                $pidArray[$workerPid] = $workerPid;
             }
         }
-        return $pid_array;
+        return $pidArray;
     }
 
     /**
@@ -1491,9 +1567,9 @@ class Worker
      *
      * @return void
      */
-    protected static function forkWorkers()
+    protected static function forkWorkers(): void
     {
-        if (static::$_OS === \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR === '/') {
             static::forkWorkersForLinux();
         } else {
             static::forkWorkersForWindows();
@@ -1505,21 +1581,15 @@ class Worker
      *
      * @return void
      */
-    protected static function forkWorkersForLinux()
+    protected static function forkWorkersForLinux(): void
     {
-
-        foreach (static::$_workers as $worker) {
-            if (static::$_status === static::STATUS_STARTING) {
+        foreach (static::$workers as $worker) {
+            if (static::$status === static::STATUS_STARTING) {
                 if (empty($worker->name)) {
                     $worker->name = $worker->getSocketName();
                 }
-                $worker_name_length = \strlen($worker->name);
-                if (static::$_maxWorkerNameLength < $worker_name_length) {
-                    static::$_maxWorkerNameLength = $worker_name_length;
-                }
             }
-
-            while (\count(static::$_pidMap[$worker->workerId]) < $worker->count) {
+            while (count(static::$pidMap[$worker->workerId]) < $worker->count) {
                 static::forkOneWorkerForLinux($worker);
             }
         }
@@ -1530,38 +1600,36 @@ class Worker
      *
      * @return void
      */
-    protected static function forkWorkersForWindows()
+    protected static function forkWorkersForWindows(): void
     {
         $files = static::getStartFilesForWindows();
-        global $argv;
-        if(\in_array('-q', $argv) || \count($files) === 1)
-        {
-            if(\count(static::$_workers) > 1)
-            {
+        if (count($files) === 1 || in_array('-q', static::getArgv())) {
+            if (count(static::$workers) > 1) {
                 static::safeEcho("@@@ Error: multi workers init in one php file are not support @@@\r\n");
-                static::safeEcho("@@@ See http://doc.workerman.net/faq/multi-woker-for-windows.html @@@\r\n");
-            }
-            elseif(\count(static::$_workers) <= 0)
-            {
+                static::safeEcho("@@@ See https://www.workerman.net/doc/workerman/faq/multi-woker-for-windows.html @@@\r\n");
+            } elseif (count(static::$workers) <= 0) {
                 exit("@@@no worker inited@@@\r\n\r\n");
             }
 
-            \reset(static::$_workers);
+            reset(static::$workers);
             /** @var Worker $worker */
-            $worker = current(static::$_workers);
+            $worker = current(static::$workers);
 
-            \ThinkWebworker\Bridge\Runtime\Timer::delAll();
+            Timer::delAll();
 
             //Update process state.
-            static::$_status = static::STATUS_RUNNING;
+            static::$status = static::STATUS_RUNNING;
 
             // Register shutdown function for checking errors.
-            \register_shutdown_function([__CLASS__, 'checkErrors']);
+            register_shutdown_function(static::checkErrors(...));
 
             // Create a global event loop.
-            if (!static::$globalEvent) {
-                $eventLoopClass = static::getEventLoopName();
-                static::$globalEvent = new $eventLoopClass;
+            if (static::$globalEvent === null) {
+                static::$eventLoopClass = $worker->eventLoop ?: static::$eventLoopClass;
+                static::$globalEvent = new static::$eventLoopClass();
+                static::$globalEvent->setErrorHandler(function ($exception) {
+                    static::stopAll(250, $exception);
+                });
             }
 
             // Reinstall signal.
@@ -1570,31 +1638,40 @@ class Worker
             // Init Timer.
             Timer::init(static::$globalEvent);
 
-            \restore_error_handler();
+            restore_error_handler();
 
             // Add an empty timer to prevent the event-loop from exiting.
-            Timer::add(1000000, function (){});
+            Timer::add(0.8, function (){});
+
+            // Compatibility with the bug in Swow where the first request on Windows fails to trigger stream_select.
+            if (extension_loaded('swow')) {
+                Timer::delay(0.1 , function(){
+                    $stream = tmpfile();
+                    static::$globalEvent->onReadable($stream, function($stream) {
+                        static::$globalEvent->offReadable($stream);
+                    });
+                });
+            }
 
             // Display UI.
-            static::safeEcho(\str_pad($worker->name, 48) . \str_pad($worker->getSocketName(), 36) . \str_pad('1', 10) . "  [ok]\n");
-            $worker->listen();
+            static::safeEcho(str_pad($worker->name, 48) . str_pad($worker->getSocketName(), 36) . str_pad('1', 10) . "  [ok]\n");
             $worker->run();
-            static::$globalEvent->loop();
-            if (static::$_status !== self::STATUS_SHUTDOWN) {
-                $err = new Exception('event-loop exited');
+            static::$globalEvent->run();
+            if (static::$status !== self::STATUS_SHUTDOWN) {
+                $err = new RuntimeException('event-loop exited');
                 static::log($err);
                 exit(250);
             }
             exit(0);
         }
-        else
-        {
-            static::$globalEvent = new \ThinkWebworker\Bridge\Runtime\Events\Select();
-            Timer::init(static::$globalEvent);
-            foreach($files as $start_file)
-            {
-                static::forkOneWorkerForWindows($start_file);
-            }
+
+        static::$globalEvent = new Select();
+        static::$globalEvent->setErrorHandler(function ($exception) {
+            static::stopAll(250, $exception);
+        });
+        Timer::init(static::$globalEvent);
+        foreach ($files as $startFile) {
+            static::forkOneWorkerForWindows($startFile);
         }
     }
 
@@ -1603,13 +1680,11 @@ class Worker
      *
      * @return array
      */
-    public static function getStartFilesForWindows() {
-        global $argv;
-        $files = array();
-        foreach($argv as $file)
-        {
-            if(\is_file($file))
-            {
+    public static function getStartFilesForWindows(): array
+    {
+        $files = [];
+        foreach (static::getArgv() as $file) {
+            if (is_file($file)) {
                 $files[$file] = $file;
             }
         }
@@ -1619,101 +1694,91 @@ class Worker
     /**
      * Fork one worker process.
      *
-     * @param string $start_file
+     * @param string $startFile
      */
-    public static function forkOneWorkerForWindows($start_file)
+    public static function forkOneWorkerForWindows(string $startFile): void
     {
-        $start_file = \realpath($start_file);
+        $startFile = realpath($startFile);
+        $descriptorSpec = [STDIN, STDOUT, STDOUT];
+        $pipes = [];
+        $process = proc_open('"' . PHP_BINARY . '" ' . " \"$startFile\" -q", $descriptorSpec, $pipes, null, null, ['bypass_shell' => true]);
 
-        $descriptorspec = array(
-            STDIN, STDOUT, STDOUT
-        );
-
-        $pipes       = array();
-        $process     = \proc_open("php \"$start_file\" -q", $descriptorspec, $pipes);
-
-        if (empty(static::$globalEvent)) {
+        if (static::$globalEvent === null) {
             static::$globalEvent = new Select();
+            static::$globalEvent->setErrorHandler(function ($exception) {
+                static::stopAll(250, $exception);
+            });
             Timer::init(static::$globalEvent);
         }
 
         // 保存子进程句柄
-        static::$_processForWindows[$start_file] = array($process, $start_file);
+        static::$processForWindows[$startFile] = [$process, $startFile];
     }
 
     /**
      * check worker status for windows.
+     *
      * @return void
      */
-    public static function checkWorkerStatusForWindows()
+    protected static function checkWorkerStatusForWindows(): void
     {
-        foreach(static::$_processForWindows as $process_data)
-        {
-            $process = $process_data[0];
-            $start_file = $process_data[1];
-            $status = \proc_get_status($process);
-            if(isset($status['running']))
-            {
-                if(!$status['running'])
-                {
-                    static::safeEcho("process $start_file terminated and try to restart\n");
-                    \proc_close($process);
-                    static::forkOneWorkerForWindows($start_file);
-                }
-            }
-            else
-            {
-                static::safeEcho("proc_get_status fail\n");
+        foreach (static::$processForWindows as $processData) {
+            $process = $processData[0];
+            $startFile = $processData[1];
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                static::safeEcho("process $startFile terminated and try to restart\n");
+                proc_close($process);
+                static::forkOneWorkerForWindows($startFile);
             }
         }
     }
-
 
     /**
      * Fork one worker process.
      *
      * @param self $worker
-     * @throws Exception
      */
-    protected static function forkOneWorkerForLinux(self $worker)
+    protected static function forkOneWorkerForLinux(self $worker): void
     {
         // Get available worker id.
         $id = static::getId($worker->workerId, 0);
-        if ($id === false) {
-            return;
-        }
-        $pid = \pcntl_fork();
+        $pid = pcntl_fork();
         // For master process.
         if ($pid > 0) {
-            static::$_pidMap[$worker->workerId][$pid] = $pid;
-            static::$_idMap[$worker->workerId][$id]   = $pid;
+            static::$pidMap[$worker->workerId][$pid] = $pid;
+            static::$idMap[$worker->workerId][$id] = $pid;
         } // For child processes.
         elseif (0 === $pid) {
-            \srand();
-            \mt_srand();
-            static::$_gracefulStop = false;
-            if (static::$_status === static::STATUS_STARTING) {
+            srand();
+            mt_srand();
+            static::$gracefulStop = false;
+            if (static::$status === static::STATUS_STARTING) {
                 static::resetStd();
             }
-            static::$_pidMap  = array();
+            static::$pidsToRestart = static::$pidMap = [];
             // Remove other listener.
-            foreach(static::$_workers as $key => $one_worker) {
-                if ($one_worker->workerId !== $worker->workerId) {
-                    $one_worker->unlisten();
-                    unset(static::$_workers[$key]);
+            foreach (static::$workers as $key => $oneWorker) {
+                if ($oneWorker->workerId !== $worker->workerId) {
+                    $oneWorker->unlisten();
+                    unset(static::$workers[$key]);
                 }
             }
             Timer::delAll();
+
             //Update process state.
-            static::$_status = static::STATUS_RUNNING;
+            static::$status = static::STATUS_RUNNING;
 
             // Register shutdown function for checking errors.
-            \register_shutdown_function(array("\\ThinkWebworker\Bridge\Runtime\\Worker", 'checkErrors'));
+            register_shutdown_function(static::checkErrors(...));
 
             // Create a global event loop.
-            if (!static::$globalEvent) {
-                $event_loop_class = static::getEventLoopName();
-                static::$globalEvent = new $event_loop_class;
+            if (static::$globalEvent === null) {
+                static::$eventLoopClass = $worker->eventLoop ?: static::$eventLoopClass;
+                static::$globalEvent = new static::$eventLoopClass();
+                static::$globalEvent->setErrorHandler(function ($exception) {
+                    static::stopAll(250, $exception);
+                });
             }
 
             // Reinstall signal.
@@ -1722,36 +1787,35 @@ class Worker
             // Init Timer.
             Timer::init(static::$globalEvent);
 
-            \restore_error_handler();
+            restore_error_handler();
 
-            static::setProcessTitle(self::$processTitle . ': worker process  ' . $worker->name . ' ' . $worker->getSocketName());
+            static::setProcessTitle('WorkerMan: worker process  ' . $worker->name . ' ' . $worker->getSocketName());
             $worker->setUserAndGroup();
             $worker->id = $id;
             $worker->run();
             // Main loop.
-            static::$globalEvent->loop();
-            if (strpos(static::$eventLoopClass, 'Events\Swoole') !== false) {
-                exit(0);
+            static::$globalEvent->run();
+            if (static::$status !== self::STATUS_SHUTDOWN) {
+                $err = new Exception('event-loop exited');
+                static::log($err);
+                exit(250);
             }
-            $err = new Exception('event-loop exited');
-            static::log($err);
-            exit(250);
+            exit(0);
         } else {
-            throw new Exception("forkOneWorker fail");
+            throw new RuntimeException("forkOneWorker fail");
         }
     }
 
     /**
      * Get worker id.
      *
-     * @param string $worker_id
+     * @param int $workerId
      * @param int $pid
-     *
-     * @return integer
+     * @return false|int|string
      */
-    protected static function getId($worker_id, $pid)
+    protected static function getId(int $workerId, int $pid): false|int|string
     {
-        return \array_search($pid, static::$_idMap[$worker_id]);
+        return array_search($pid, static::$idMap[$workerId]);
     }
 
     /**
@@ -1759,30 +1823,30 @@ class Worker
      *
      * @return void
      */
-    public function setUserAndGroup()
+    public function setUserAndGroup(): void
     {
         // Get uid.
-        $user_info = \posix_getpwnam($this->user);
-        if (!$user_info) {
-            static::log("Warning: User {$this->user} not exists");
+        $userInfo = posix_getpwnam($this->user);
+        if (!$userInfo) {
+            static::log("Warning: User $this->user not exists");
             return;
         }
-        $uid = $user_info['uid'];
+        $uid = $userInfo['uid'];
         // Get gid.
         if ($this->group) {
-            $group_info = \posix_getgrnam($this->group);
-            if (!$group_info) {
-                static::log("Warning: Group {$this->group} not exists");
+            $groupInfo = posix_getgrnam($this->group);
+            if (!$groupInfo) {
+                static::log("Warning: Group $this->group not exists");
                 return;
             }
-            $gid = $group_info['gid'];
+            $gid = $groupInfo['gid'];
         } else {
-            $gid = $user_info['gid'];
+            $gid = $userInfo['gid'];
         }
 
         // Set uid and gid.
-        if ($uid !== \posix_getuid() || $gid !== \posix_getgid()) {
-            if (!\posix_setgid($gid) || !\posix_initgroups($user_info['name'], $gid) || !\posix_setuid($uid)) {
+        if ($uid !== posix_getuid() || $gid !== posix_getgid()) {
+            if (!posix_setgid($gid) || !posix_initgroups($userInfo['name'], $gid) || !posix_setuid($uid)) {
                 static::log("Warning: change gid or uid fail.");
             }
         }
@@ -1794,27 +1858,22 @@ class Worker
      * @param string $title
      * @return void
      */
-    protected static function setProcessTitle($title)
+    protected static function setProcessTitle(string $title): void
     {
-        \set_error_handler(function(){});
-        // >=php 5.5
-        if (\function_exists('cli_set_process_title')) {
-            \cli_set_process_title($title);
-        } // Need proctitle when php<=5.5 .
-        elseif (\extension_loaded('proctitle') && \function_exists('setproctitle')) {
-            \setproctitle($title);
-        }
-        \restore_error_handler();
+        set_error_handler(static fn (...$args): bool => true);
+        cli_set_process_title($title);
+        restore_error_handler();
     }
 
     /**
      * Monitor all child processes.
      *
      * @return void
+     * @throws Throwable
      */
-    protected static function monitorWorkers()
+    protected static function monitorWorkers(): void
     {
-        if (static::$_OS === \OS_TYPE_LINUX) {
+        if (DIRECTORY_SEPARATOR === '/') {
             static::monitorWorkersForLinux();
         } else {
             static::monitorWorkersForWindows();
@@ -1826,70 +1885,71 @@ class Worker
      *
      * @return void
      */
-    protected static function monitorWorkersForLinux()
+    protected static function monitorWorkersForLinux(): void
     {
-        static::$_status = static::STATUS_RUNNING;
+        static::$status = static::STATUS_RUNNING;
+        // @phpstan-ignore-next-line While loop condition is always true.
         while (1) {
             // Calls signal handlers for pending signals.
-            \pcntl_signal_dispatch();
+            pcntl_signal_dispatch();
             // Suspends execution of the current process until a child has exited, or until a signal is delivered
             $status = 0;
-            $pid    = \pcntl_wait($status, \WUNTRACED);
+            $pid = pcntl_wait($status, WUNTRACED);
             // Calls signal handlers for pending signals again.
-            \pcntl_signal_dispatch();
+            pcntl_signal_dispatch();
             // If a child has already exited.
             if ($pid > 0) {
                 // Find out which worker process exited.
-                foreach (static::$_pidMap as $worker_id => $worker_pid_array) {
-                    if (isset($worker_pid_array[$pid])) {
-                        $worker = static::$_workers[$worker_id];
+                foreach (static::$pidMap as $workerId => $workerPidArray) {
+                    if (isset($workerPidArray[$pid])) {
+                        $worker = static::$workers[$workerId];
                         // Fix exit with status 2 for php8.2
-                        if ($status === \SIGINT && static::$_status === static::STATUS_SHUTDOWN) {
+                        if ($status === SIGINT && static::$status === static::STATUS_SHUTDOWN) {
                             $status = 0;
                         }
                         // Exit status.
                         if ($status !== 0) {
-                            static::log("worker[{$worker->name}:$pid] exit with status $status");
+                            static::log("worker[$worker->name:$pid] exit with status $status");
                         }
 
                         // onWorkerExit
-                        if ($worker->onWorkerExit) {
+                        if (static::$onWorkerExit) {
                             try {
-                                ($worker->onWorkerExit)($worker, $status, $pid);
-                            } catch (\Throwable $exception) {
-                                static::log("worker[{$worker->name}] onWorkerExit $exception");
+                                (static::$onWorkerExit)($worker, $status, $pid);
+                            } catch (Throwable $exception) {
+                                static::log("worker[$worker->name] onWorkerExit $exception");
                             }
                         }
 
                         // For Statistics.
-                        if (!isset(static::$_globalStatistics['worker_exit_info'][$worker_id][$status])) {
-                            static::$_globalStatistics['worker_exit_info'][$worker_id][$status] = 0;
-                        }
-                        ++static::$_globalStatistics['worker_exit_info'][$worker_id][$status];
+                        static::$globalStatistics['worker_exit_info'][$workerId][$status] ??= 0;
+                        static::$globalStatistics['worker_exit_info'][$workerId][$status]++;
 
                         // Clear process data.
-                        unset(static::$_pidMap[$worker_id][$pid]);
+                        unset(static::$pidMap[$workerId][$pid]);
 
                         // Mark id is available.
-                        $id                              = static::getId($worker_id, $pid);
-                        static::$_idMap[$worker_id][$id] = 0;
+                        $id = static::getId($workerId, $pid);
+                        if ($id !== false) {
+                            static::$idMap[$workerId][$id] = 0;
+                        }
 
                         break;
                     }
                 }
                 // Is still running state then fork a new worker process.
-                if (static::$_status !== static::STATUS_SHUTDOWN) {
+                if (static::$status !== static::STATUS_SHUTDOWN) {
                     static::forkWorkers();
                     // If reloading continue.
-                    if (isset(static::$_pidsToRestart[$pid])) {
-                        unset(static::$_pidsToRestart[$pid]);
+                    if (isset(static::$pidsToRestart[$pid])) {
+                        unset(static::$pidsToRestart[$pid]);
                         static::reload();
                     }
                 }
             }
 
-            // If shutdown state and all child processes exited then master process exit.
-            if (static::$_status === static::STATUS_SHUTDOWN && !static::getAllWorkerPids()) {
+            // If shutdown state and all child processes exited, then master process exit.
+            if (static::$status === static::STATUS_SHUTDOWN && empty(static::getAllWorkerPids())) {
                 static::exitAndClearAll();
             }
         }
@@ -1900,32 +1960,35 @@ class Worker
      *
      * @return void
      */
-    protected static function monitorWorkersForWindows()
+    protected static function monitorWorkersForWindows(): void
     {
-        Timer::add(1, "\\ThinkWebworker\Bridge\Runtime\\Worker::checkWorkerStatusForWindows");
+        Timer::add(1, static::checkWorkerStatusForWindows(...));
 
-        static::$globalEvent->loop();
+        static::$globalEvent->run();
     }
 
     /**
      * Exit current process.
-     *
-     * @return void
      */
-    protected static function exitAndClearAll()
+    protected static function exitAndClearAll(): void
     {
-        foreach (static::$_workers as $worker) {
-            $socket_name = $worker->getSocketName();
-            if ($worker->transport === 'unix' && $socket_name) {
-                list(, $address) = \explode(':', $socket_name, 2);
+        clearstatcache();
+        foreach (static::$workers as $worker) {
+            $socketName = $worker->getSocketName();
+            if ($worker->transport === 'unix' && $socketName) {
+                [, $address] = explode(':', $socketName, 2);
                 $address = substr($address, strpos($address, '/') + 2);
-                @\unlink($address);
+                if (file_exists($address)) {
+                    @unlink($address);
+                }
             }
         }
-        @\unlink(static::$pidFile);
-        static::log("think-webworker[" . \basename(static::$_startFile) . "] has been stopped");
+        if (file_exists(static::$pidFile)) {
+            @unlink(static::$pidFile);
+        }
+        static::log("think-webworker[" . basename(static::$startFile) . "] has been stopped");
         if (static::$onMasterStop) {
-            \call_user_func(static::$onMasterStop);
+            (static::$onMasterStop)();
         }
         exit(0);
     }
@@ -1935,84 +1998,74 @@ class Worker
      *
      * @return void
      */
-    protected static function reload()
+    protected static function reload(): void
     {
         // For master process.
-        if (static::$_masterPid === \posix_getpid()) {
-            if (static::$_gracefulStop) {
-                $sig = \SIGUSR2;
-            } else {
-                $sig = \SIGUSR1;
-            }
+        if (static::$masterPid === posix_getpid()) {
+            $sig = static::getGracefulStop() ? SIGUSR2 : SIGUSR1;
             // Set reloading state.
-            if (static::$_status !== static::STATUS_RELOADING && static::$_status !== static::STATUS_SHUTDOWN) {
-                static::log("think-webworker[" . \basename(static::$_startFile) . "] reloading");
-                static::$_status = static::STATUS_RELOADING;
+            if (static::$status === static::STATUS_RUNNING) {
+                static::log("think-webworker[" . basename(static::$startFile) . "] reloading");
+                static::$status = static::STATUS_RELOADING;
+
+                static::resetStd();
                 // Try to emit onMasterReload callback.
                 if (static::$onMasterReload) {
                     try {
-                        \call_user_func(static::$onMasterReload);
-                    } catch (\Exception $e) {
-                        static::stopAll(250, $e);
-                    } catch (\Error $e) {
+                        (static::$onMasterReload)();
+                    } catch (Throwable $e) {
                         static::stopAll(250, $e);
                     }
                     static::initId();
                 }
 
                 // Send reload signal to all child processes.
-                $reloadable_pid_array = array();
-                foreach (static::$_pidMap as $worker_id => $worker_pid_array) {
-                    $worker = static::$_workers[$worker_id];
+                $reloadablePidArray = [];
+                foreach (static::$pidMap as $workerId => $workerPidArray) {
+                    $worker = static::$workers[$workerId];
                     if ($worker->reloadable) {
-                        foreach ($worker_pid_array as $pid) {
-                            $reloadable_pid_array[$pid] = $pid;
-                        }
-                    } else {
-                        foreach ($worker_pid_array as $pid) {
-                            // Send reload signal to a worker process which reloadable is false.
-                            \posix_kill($pid, $sig);
-                        }
+                        $reloadablePidArray += $workerPidArray;
+                        continue;
                     }
+                    // Send reload signal to a worker process which reloadable is false.
+                    array_walk($workerPidArray, static fn ($pid) => posix_kill($pid, $sig));
                 }
-
                 // Get all pids that are waiting reload.
-                static::$_pidsToRestart = \array_intersect(static::$_pidsToRestart, $reloadable_pid_array);
-
+                static::$pidsToRestart = array_intersect(static::$pidsToRestart, $reloadablePidArray);
             }
 
             // Reload complete.
-            if (empty(static::$_pidsToRestart)) {
-                if (static::$_status !== static::STATUS_SHUTDOWN) {
-                    static::$_status = static::STATUS_RUNNING;
+            if (empty(static::$pidsToRestart)) {
+                if (static::$status !== static::STATUS_SHUTDOWN) {
+                    static::$status = static::STATUS_RUNNING;
                 }
                 return;
             }
             // Continue reload.
-            $one_worker_pid = \current(static::$_pidsToRestart);
+            $oneWorkerPid = current(static::$pidsToRestart);
             // Send reload signal to a worker process.
-            \posix_kill($one_worker_pid, $sig);
-            // If the process does not exit after static::$stopTimeout seconds try to kill it.
-            if(!static::$_gracefulStop){
-                Timer::add(static::$stopTimeout, '\posix_kill', array($one_worker_pid, \SIGKILL), false);
+            posix_kill($oneWorkerPid, $sig);
+            // If the process does not exit after stopTimeout seconds try to kill it.
+            if (!static::getGracefulStop()) {
+                Timer::add(static::$stopTimeout, posix_kill(...), [$oneWorkerPid, SIGKILL], false);
             }
         } // For child processes.
         else {
-            \reset(static::$_workers);
-            $worker = \current(static::$_workers);
+            reset(static::$workers);
+            $worker = current(static::$workers);
             // Try to emit onWorkerReload callback.
             if ($worker->onWorkerReload) {
                 try {
-                    \call_user_func($worker->onWorkerReload, $worker);
-                } catch (\Exception $e) {
-                    static::stopAll(250, $e);
-                } catch (\Error $e) {
+                    ($worker->onWorkerReload)($worker);
+                } catch (Throwable $e) {
                     static::stopAll(250, $e);
                 }
             }
 
             if ($worker->reloadable) {
                 static::stopAll();
+            } else {
+                static::resetStd();
             }
         }
     }
@@ -2021,74 +2074,78 @@ class Worker
      * Stop all.
      *
      * @param int $code
-     * @param string $log
+     * @param mixed $log
      */
-    public static function stopAll($code = 0, $log = '')
+    public static function stopAll(int $code = 0, mixed $log = ''): void
     {
-        if ($log) {
-            static::log($log);
-        }
-
-        static::$_status = static::STATUS_SHUTDOWN;
+        static::$status = static::STATUS_SHUTDOWN;
         // For master process.
-        if (\DIRECTORY_SEPARATOR === '/' && static::$_masterPid === \posix_getpid()) {
-            static::log("think-webworker[" . \basename(static::$_startFile) . "] stopping ...");
-            $worker_pid_array = static::getAllWorkerPids();
+        if (DIRECTORY_SEPARATOR === '/' && static::$masterPid === posix_getpid()) {
+            if ($log) {
+                static::log("think-webworker[" . basename(static::$startFile) . "] $log");
+            }
+            static::log("think-webworker[" . basename(static::$startFile) . "] stopping" . ($code ? ", code [$code]" : ''));
+            $workerPidArray = static::getAllWorkerPids();
             // Send stop signal to all child processes.
-            if (static::$_gracefulStop) {
-                $sig = \SIGQUIT;
-            } else {
-                $sig = \SIGINT;
-            }
-            foreach ($worker_pid_array as $worker_pid) {
-                if (static::$daemonize) {
-                    \posix_kill($worker_pid, $sig);
+            $sig = static::getGracefulStop() ? SIGQUIT : SIGINT;
+            foreach ($workerPidArray as $workerPid) {
+                // Fix exit with status 2 for php8.2
+                if ($sig === SIGINT && !static::$daemonize) {
+                    Timer::add(1, posix_kill(...), [$workerPid, SIGINT], false);
                 } else {
-                    Timer::add(1, '\posix_kill', array($worker_pid, $sig), false);
+                    posix_kill($workerPid, $sig);
                 }
-                if(!static::$_gracefulStop){
-                    Timer::add(static::$stopTimeout, '\posix_kill', array($worker_pid, \SIGKILL), false);
+                if (!static::getGracefulStop()) {
+                    Timer::add(ceil(static::$stopTimeout), posix_kill(...), [$workerPid, SIGKILL], false);
                 }
             }
-            Timer::add(1, "\\ThinkWebworker\Bridge\Runtime\\Worker::checkIfChildRunning");
-            // Remove statistics file.
-            if (\is_file(static::$_statisticsFile)) {
-                @\unlink(static::$_statisticsFile);
-            }
+            Timer::add(1, static::checkIfChildRunning(...));
         } // For child processes.
         else {
+            if ($code && $log) {
+                static::log($log);
+            }
             // Execute exit.
-            $workers = array_reverse(static::$_workers);
-            foreach ($workers as $worker) {
-                if(!$worker->stopping){
-                    $worker->stop();
-                    $worker->stopping = true;
-                }
-            }
-            if (!static::$_gracefulStop || ConnectionInterface::$statistics['connection_count'] <= 0) {
-                static::$_workers = array();
-                if (static::$globalEvent) {
-                    static::$globalEvent->destroy();
-                }
+            $workers = array_reverse(static::$workers);
+            array_walk($workers, static fn (Worker $worker, mixed ...$args) => $worker->stop(false));
 
-                try {
-                    exit($code);
-                } catch (Exception $e) {
-
+            $callback = function () use ($code, $workers) {
+                $allWorkerConnectionClosed = true;
+                if (!static::getGracefulStop()) {
+                    foreach ($workers as $worker) {
+                        foreach ($worker->connections as $connection) {
+                            // Delay closing, waiting for data to be sent.
+                            if (!$connection->getRecvBufferQueueSize() && !isset($connection->context->closeTimer)) {
+                                $connection->context->closeTimer = Timer::delay(0.01, static fn () => $connection->close());
+                            }
+                            $allWorkerConnectionClosed = false;
+                        }
+                    }
                 }
-            }
+                if ((!static::getGracefulStop() && $allWorkerConnectionClosed) || ConnectionInterface::$statistics['connection_count'] <= 0) {
+                    static::$globalEvent?->stop();
+                    try {
+                        // Ignore Swoole ExitException: Swoole exit.
+                        exit($code);
+                        /** @phpstan-ignore-next-line */
+                    } catch (Throwable) {
+                        // do nothing
+                    }
+                }
+            };
+            Timer::repeat(0.01, $callback);
         }
     }
 
     /**
      * check if child processes is really running
      */
-    public static function checkIfChildRunning()
+    public static function checkIfChildRunning(): void
     {
-        foreach (static::$_pidMap as $worker_id => $worker_pid_array) {
-            foreach ($worker_pid_array as $pid => $worker_pid) {
-                if (!\posix_kill($pid, 0)) {
-                    unset(static::$_pidMap[$worker_id][$pid]);
+        foreach (static::$pidMap as $workerId => $workerPidArray) {
+            foreach ($workerPidArray as $pid => $workerPid) {
+                if (!posix_kill($pid, 0)) {
+                    unset(static::$pidMap[$workerId][$pid]);
                 }
             }
         }
@@ -2097,11 +2154,11 @@ class Worker
     /**
      * Get process status.
      *
-     * @return number
+     * @return int
      */
-    public static function getStatus()
+    public static function getStatus(): int
     {
-        return static::$_status;
+        return static::$status;
     }
 
     /**
@@ -2109,93 +2166,100 @@ class Worker
      *
      * @return bool
      */
-    public static function getGracefulStop()
+    public static function getGracefulStop(): bool
     {
-        return static::$_gracefulStop;
+        return static::$gracefulStop;
     }
 
     /**
+     *
      * Write statistics data to disk.
      *
      * @return void
      */
-    protected static function writeStatisticsToStatusFile()
+    protected static function writeStatisticsToStatusFile(): void
     {
         // For master process.
-        if (static::$_masterPid === \posix_getpid()) {
-            $all_worker_info = array();
-            foreach(static::$_pidMap as $worker_id => $pid_array) {
-                /** @var Worker $worker */
-                $worker = static::$_workers[$worker_id];
-                foreach($pid_array as $pid) {
-                    $all_worker_info[$pid] = array('name' => $worker->name, 'listen' => $worker->getSocketName());
+        if (static::$masterPid === posix_getpid()) {
+            $allWorkerInfo = [];
+            foreach (static::$pidMap as $workerId => $pidArray) {
+                $worker = static::$workers[$workerId];
+                foreach ($pidArray as $pid) {
+                    $allWorkerInfo[$pid] = ['name' => $worker->name, 'listen' => $worker->getSocketName()];
                 }
             }
-
-            \file_put_contents(static::$_statisticsFile, \serialize($all_worker_info)."\n", \FILE_APPEND);
-            $loadavg = \function_exists('sys_getloadavg') ? \array_map('round', \sys_getloadavg(), array(2,2,2)) : array('-', '-', '-');
-            \file_put_contents(static::$_statisticsFile,
-                "----------------------------------------------GLOBAL STATUS----------------------------------------------------\n", \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile,
-                'Runtime version:' . static::VERSION . "          PHP version:" . \PHP_VERSION . "\n", \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile, 'start time:' . \date('Y-m-d H:i:s',
-                    static::$_globalStatistics['start_timestamp']) . '   run ' . \floor((\time() - static::$_globalStatistics['start_timestamp']) / (24 * 60 * 60)) . ' days ' . \floor(((\time() - static::$_globalStatistics['start_timestamp']) % (24 * 60 * 60)) / (60 * 60)) . " hours   \n",
+            file_put_contents(static::$statisticsFile, '');
+            chmod(static::$statisticsFile, 0722);
+            file_put_contents(static::$statisticsFile, serialize($allWorkerInfo) . "\n", FILE_APPEND);
+            $loadavg = function_exists('sys_getloadavg') ? array_map(round(...), sys_getloadavg(), [2, 2, 2]) : ['-', '-', '-'];
+            file_put_contents(static::$statisticsFile,
+                (static::$daemonize ? "Start worker in DAEMON mode." : "Start worker in DEBUG mode.") . "\n", FILE_APPEND);
+            file_put_contents(static::$statisticsFile,
+                "---------------------------------------------------GLOBAL STATUS---------------------------------------------------------\n", FILE_APPEND);
+            file_put_contents(static::$statisticsFile, static::getVersionLine(), FILE_APPEND);
+            file_put_contents(static::$statisticsFile, 'start time:' . date('Y-m-d H:i:s',
+                    static::$globalStatistics['start_timestamp'])
+                . '   run ' . floor((time() - static::$globalStatistics['start_timestamp']) / (24 * 60 * 60))
+                . ' days ' . floor(((time() - static::$globalStatistics['start_timestamp']) % (24 * 60 * 60)) / (60 * 60))
+                . " hours   " . 'load average: ' . implode(", ", $loadavg) . "\n", FILE_APPEND);
+            file_put_contents(static::$statisticsFile,
+                count(static::$pidMap) . ' workers    ' . count(static::getAllWorkerPids()) . " processes\n",
                 FILE_APPEND);
-            $load_str = 'load average: ' . \implode(", ", $loadavg);
-            \file_put_contents(static::$_statisticsFile,
-                \str_pad($load_str, 33) . 'event-loop:' . static::getEventLoopName() . "\n", \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile,
-                \count(static::$_pidMap) . ' workers       ' . \count(static::getAllWorkerPids()) . " processes\n",
-                \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile,
-                \str_pad('worker_name', static::$_maxWorkerNameLength) . " exit_status      exit_count\n", \FILE_APPEND);
-            foreach (static::$_pidMap as $worker_id => $worker_pid_array) {
-                $worker = static::$_workers[$worker_id];
-                if (isset(static::$_globalStatistics['worker_exit_info'][$worker_id])) {
-                    foreach (static::$_globalStatistics['worker_exit_info'][$worker_id] as $worker_exit_status => $worker_exit_count) {
-                        \file_put_contents(static::$_statisticsFile,
-                            \str_pad($worker->name, static::$_maxWorkerNameLength) . " " . \str_pad($worker_exit_status,
-                                16) . " $worker_exit_count\n", \FILE_APPEND);
+            file_put_contents(static::$statisticsFile,
+                str_pad('name', static::getUiColumnLength('maxWorkerNameLength')) . "     event-loop     exit_status     exit_count\n", FILE_APPEND);
+            foreach (static::$pidMap as $workerId => $workerPidArray) {
+                $worker = static::$workers[$workerId];
+                if (isset(static::$globalStatistics['worker_exit_info'][$workerId])) {
+                    foreach (static::$globalStatistics['worker_exit_info'][$workerId] as $workerExitStatus => $workerExitCount) {
+                        file_put_contents(static::$statisticsFile,
+                            str_pad($worker->name, static::getUiColumnLength('maxWorkerNameLength')) . "     " .
+                            str_pad($worker->context->eventLoopName, 14) . " " .
+                            str_pad((string)$workerExitStatus, 16) . str_pad((string)$workerExitCount, 16) . "\n", FILE_APPEND);
                     }
                 } else {
-                    \file_put_contents(static::$_statisticsFile,
-                        \str_pad($worker->name, static::$_maxWorkerNameLength) . " " . \str_pad(0, 16) . " 0\n",
-                        \FILE_APPEND);
+                    file_put_contents(static::$statisticsFile,
+                        str_pad($worker->name, static::getUiColumnLength('maxWorkerNameLength')) . "     " .
+                        str_pad($worker->context->eventLoopName, 14) . " " .
+                        str_pad('0', 16) . str_pad('0', 16) . "\n", FILE_APPEND);
                 }
             }
-            \file_put_contents(static::$_statisticsFile,
-                "----------------------------------------------PROCESS STATUS---------------------------------------------------\n",
-                \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile,
-                "pid\tmemory  " . \str_pad('listening', static::$_maxSocketNameLength) . " " . \str_pad('worker_name',
-                    static::$_maxWorkerNameLength) . " connections " . \str_pad('send_fail', 9) . " "
-                . \str_pad('timers', 8) . \str_pad('total_request', 13) ." qps    status\n", \FILE_APPEND);
+            file_put_contents(static::$statisticsFile,
+                "---------------------------------------------------PROCESS STATUS--------------------------------------------------------\n",
+                FILE_APPEND);
+            file_put_contents(static::$statisticsFile,
+                "pid\tmemory  " . str_pad('listening', static::getUiColumnLength('maxSocketNameLength')) . " " . str_pad('name',
+                    static::getUiColumnLength('maxWorkerNameLength')) . " connections " . str_pad('send_fail', 9) . " "
+                . str_pad('timers', 8) . str_pad('total_request', 13) . " qps    status\n", FILE_APPEND);
 
-            \chmod(static::$_statisticsFile, 0722);
-
-            foreach (static::getAllWorkerPids() as $worker_pid) {
-                \posix_kill($worker_pid, \SIGIOT);
+            foreach (static::getAllWorkerPids() as $workerPid) {
+                posix_kill($workerPid, SIGIOT);
             }
             return;
         }
 
-        // For child processes.
-        \gc_collect_cycles();
-        if (\function_exists('gc_mem_caches')) {
-            \gc_mem_caches();
-        }
-        \reset(static::$_workers);
-        /** @var \ThinkWebworker\Bridge\Runtime\Worker $worker */
-        $worker            = current(static::$_workers);
-        $worker_status_str = \posix_getpid() . "\t" . \str_pad(round(memory_get_usage(false) / (1024 * 1024), 2) . "M", 7)
-            . " " . \str_pad($worker->getSocketName(), static::$_maxSocketNameLength) . " "
-            . \str_pad(($worker->name === $worker->getSocketName() ? 'none' : $worker->name), static::$_maxWorkerNameLength)
+        reset(static::$workers);
+        /** @var static $worker */
+        $worker = current(static::$workers);
+        $workerStatusStr = posix_getpid() . "\t" . str_pad(round(memory_get_usage() / (1024 * 1024), 2) . "M", 7)
+            . " " . str_pad($worker->getSocketName(), static::getUiColumnLength('maxSocketNameLength')) . " "
+            . str_pad(($worker->name === $worker->getSocketName() ? 'none' : $worker->name), static::getUiColumnLength('maxWorkerNameLength'))
             . " ";
-        $worker_status_str .= \str_pad(ConnectionInterface::$statistics['connection_count'], 11)
-            . " " .  \str_pad(ConnectionInterface::$statistics['send_fail'], 9)
-            . " " . \str_pad(static::$globalEvent->getTimerCount(), 7)
-            . " " . \str_pad(ConnectionInterface::$statistics['total_request'], 13) . "\n";
-        \file_put_contents(static::$_statisticsFile, $worker_status_str, \FILE_APPEND);
+        $workerStatusStr .= str_pad((string)ConnectionInterface::$statistics['connection_count'], 11)
+            . " " . str_pad((string)ConnectionInterface::$statistics['send_fail'], 9)
+            . " " . str_pad((string)static::$globalEvent->getTimerCount(), 7)
+            . " " . str_pad((string)ConnectionInterface::$statistics['total_request'], 13) . "\n";
+        file_put_contents(static::$statisticsFile, $workerStatusStr, FILE_APPEND);
+    }
+
+    /**
+     * Get UI column length
+     *
+     * @param $name
+     * @return int
+     */
+    protected static function getUiColumnLength($name): int
+    {
+        return static::$uiLengthData[$name] ?? 0;
     }
 
     /**
@@ -2203,292 +2267,279 @@ class Worker
      *
      * @return void
      */
-    protected static function writeConnectionsStatisticsToStatusFile()
+    protected static function writeConnectionsStatisticsToStatusFile(): void
     {
         // For master process.
-        if (static::$_masterPid === \posix_getpid()) {
-            \file_put_contents(static::$_statisticsFile, "--------------------------------------------------------------------- THINK-WEBWORKER CONNECTION STATUS --------------------------------------------------------------------------------\n", \FILE_APPEND);
-            \file_put_contents(static::$_statisticsFile, "PID      Worker          CID       Trans   Protocol        ipv4   ipv6   Recv-Q       Send-Q       Bytes-R      Bytes-W       Status         Local Address          Foreign Address\n", \FILE_APPEND);
-            \chmod(static::$_statisticsFile, 0722);
-            foreach (static::getAllWorkerPids() as $worker_pid) {
-                \posix_kill($worker_pid, \SIGIO);
+        if (static::$masterPid === posix_getpid()) {
+            file_put_contents(static::$connectionsFile, '');
+            chmod(static::$connectionsFile, 0722);
+            file_put_contents(static::$connectionsFile, "--------------------------------------------------------------------- THINK-WEBWORKER CONNECTION STATUS --------------------------------------------------------------------------------\n", FILE_APPEND);
+            file_put_contents(static::$connectionsFile, "PID      Worker          CID       Trans   Protocol        ipv4   ipv6   Recv-Q       Send-Q       Bytes-R      Bytes-W       Status         Local Address          Foreign Address\n", FILE_APPEND);
+            foreach (static::getAllWorkerPids() as $workerPid) {
+                posix_kill($workerPid, SIGIO);
             }
             return;
         }
 
         // For child processes.
-        $bytes_format = function($bytes)
-        {
-            if($bytes > 1024*1024*1024*1024) {
-                return round($bytes/(1024*1024*1024*1024), 1)."TB";
+        $bytesFormat = function ($bytes) {
+            if ($bytes > 1024 * 1024 * 1024 * 1024) {
+                return round($bytes / (1024 * 1024 * 1024 * 1024), 1) . "TB";
             }
-            if($bytes > 1024*1024*1024) {
-                return round($bytes/(1024*1024*1024), 1)."GB";
+            if ($bytes > 1024 * 1024 * 1024) {
+                return round($bytes / (1024 * 1024 * 1024), 1) . "GB";
             }
-            if($bytes > 1024*1024) {
-                return round($bytes/(1024*1024), 1)."MB";
+            if ($bytes > 1024 * 1024) {
+                return round($bytes / (1024 * 1024), 1) . "MB";
             }
-            if($bytes > 1024) {
-                return round($bytes/(1024), 1)."KB";
+            if ($bytes > 1024) {
+                return round($bytes / (1024), 1) . "KB";
             }
-            return $bytes."B";
+            return $bytes . "B";
         };
 
-        $pid = \posix_getpid();
+        $pid = posix_getpid();
         $str = '';
-        \reset(static::$_workers);
-        $current_worker = current(static::$_workers);
-        $default_worker_name = $current_worker->name;
+        reset(static::$workers);
+        $currentWorker = current(static::$workers);
+        $defaultWorkerName = $currentWorker->name;
 
-        /** @var \ThinkWebworker\Bridge\Runtime\Worker $worker */
-        foreach(TcpConnection::$connections as $connection) {
-            /** @var \ThinkWebworker\Bridge\Runtime\Connection\TcpConnection $connection */
-            $transport      = $connection->transport;
-            $ipv4           = $connection->isIpV4() ? ' 1' : ' 0';
-            $ipv6           = $connection->isIpV6() ? ' 1' : ' 0';
-            $recv_q         = $bytes_format($connection->getRecvBufferQueueSize());
-            $send_q         = $bytes_format($connection->getSendBufferQueueSize());
-            $local_address  = \trim($connection->getLocalAddress());
-            $remote_address = \trim($connection->getRemoteAddress());
-            $state          = $connection->getStatus(false);
-            $bytes_read     = $bytes_format($connection->bytesRead);
-            $bytes_written  = $bytes_format($connection->bytesWritten);
-            $id             = $connection->id;
-            $protocol       = $connection->protocol ? $connection->protocol : $connection->transport;
-            $pos            = \strrpos($protocol, '\\');
+        foreach (TcpConnection::$connections as $connection) {
+            /** @var TcpConnection $connection */
+            $transport = $connection->transport;
+            $ipv4 = $connection->isIpV4() ? ' 1' : ' 0';
+            $ipv6 = $connection->isIpV6() ? ' 1' : ' 0';
+            $recvQ = $bytesFormat($connection->getRecvBufferQueueSize());
+            $sendQ = $bytesFormat($connection->getSendBufferQueueSize());
+            $localAddress = trim($connection->getLocalAddress());
+            $remoteAddress = trim($connection->getRemoteAddress());
+            $state = $connection->getStatus(false);
+            $bytesRead = $bytesFormat($connection->bytesRead);
+            $bytesWritten = $bytesFormat($connection->bytesWritten);
+            $id = $connection->id;
+            $protocol = $connection->protocol ?: $connection->transport;
+            $pos = strrpos($protocol, '\\');
             if ($pos) {
-                $protocol = \substr($protocol, $pos+1);
+                $protocol = substr($protocol, $pos + 1);
             }
-            if (\strlen($protocol) > 15) {
-                $protocol = \substr($protocol, 0, 13) . '..';
+            if (strlen($protocol) > 15) {
+                $protocol = substr($protocol, 0, 13) . '..';
             }
-            $worker_name = isset($connection->worker) ? $connection->worker->name : $default_worker_name;
-            if (\strlen($worker_name) > 14) {
-                $worker_name = \substr($worker_name, 0, 12) . '..';
+            $workerName = isset($connection->worker) ? $connection->worker->name : $defaultWorkerName;
+            if (strlen($workerName) > 14) {
+                $workerName = substr($workerName, 0, 12) . '..';
             }
-            $str .= \str_pad($pid, 9) . \str_pad($worker_name, 16) .  \str_pad($id, 10) . \str_pad($transport, 8)
-                . \str_pad($protocol, 16) . \str_pad($ipv4, 7) . \str_pad($ipv6, 7) . \str_pad($recv_q, 13)
-                . \str_pad($send_q, 13) . \str_pad($bytes_read, 13) . \str_pad($bytes_written, 13) . ' '
-                . \str_pad($state, 14) . ' ' . \str_pad($local_address, 22) . ' ' . \str_pad($remote_address, 22) ."\n";
+            $str .= str_pad((string)$pid, 9) . str_pad($workerName, 16) . str_pad((string)$id, 10) . str_pad($transport, 8)
+                . str_pad($protocol, 16) . str_pad($ipv4, 7) . str_pad($ipv6, 7) . str_pad($recvQ, 13)
+                . str_pad($sendQ, 13) . str_pad($bytesRead, 13) . str_pad($bytesWritten, 13) . ' '
+                . str_pad($state, 14) . ' ' . str_pad($localAddress, 22) . ' ' . str_pad($remoteAddress, 22) . "\n";
         }
         if ($str) {
-            \file_put_contents(static::$_statisticsFile, $str, \FILE_APPEND);
+            file_put_contents(static::$connectionsFile, $str, FILE_APPEND);
         }
     }
 
     /**
      * Check errors when current process exited.
      *
+     * @param mixed ...$args
      * @return void
      */
-    public static function checkErrors()
+    public static function checkErrors(mixed ...$args): void
     {
-        if (static::STATUS_SHUTDOWN !== static::$_status) {
-            $error_msg = static::$_OS === \OS_TYPE_LINUX ? 'Worker['. \posix_getpid() .'] process terminated' : 'Worker process terminated';
-            $errors    = error_get_last();
-            if ($errors && ($errors['type'] === \E_ERROR ||
-                    $errors['type'] === \E_PARSE ||
-                    $errors['type'] === \E_CORE_ERROR ||
-                    $errors['type'] === \E_COMPILE_ERROR ||
-                    $errors['type'] === \E_RECOVERABLE_ERROR)
+        if (static::STATUS_SHUTDOWN !== static::$status) {
+            $errorMsg = DIRECTORY_SEPARATOR === '/' ? 'Worker[' . posix_getpid() . '] process terminated' : 'Worker process terminated';
+            $errors = error_get_last();
+            if ($errors && ($errors['type'] === E_ERROR ||
+                    $errors['type'] === E_PARSE ||
+                    $errors['type'] === E_CORE_ERROR ||
+                    $errors['type'] === E_COMPILE_ERROR ||
+                    $errors['type'] === E_RECOVERABLE_ERROR)
             ) {
-                $error_msg .= ' with ERROR: ' . static::getErrorType($errors['type']) . " \"{$errors['message']} in {$errors['file']} on line {$errors['line']}\"";
+                $errorMsg .= ' with ERROR: ' . static::getErrorType($errors['type']) . " \"{$errors['message']} in {$errors['file']} on line {$errors['line']}\"";
             }
-            static::log($error_msg);
+            static::log($errorMsg);
         }
     }
 
     /**
      * Get error message by error code.
      *
-     * @param integer $type
+     * @param int $type
      * @return string
      */
-    protected static function getErrorType($type)
+    protected static function getErrorType(int $type): string
     {
-        if(isset(self::$_errorType[$type])) {
-            return self::$_errorType[$type];
-        }
-
-        return '';
+        return self::ERROR_TYPE[$type] ?? '';
     }
 
     /**
      * Log.
      *
-     * @param string $msg
+     * @param Stringable|string $msg
+     * @param bool $decorated
      * @return void
      */
-    public static function log($msg)
+    public static function log(Stringable|string $msg, bool $decorated = false): void
     {
-        $msg = $msg . "\n";
+        $msg = trim((string)$msg);
+
         if (!static::$daemonize) {
-            static::safeEcho($msg);
+            static::safeEcho("$msg\n", $decorated);
         }
-        \file_put_contents((string)static::$logFile, \date('Y-m-d H:i:s') . ' ' . 'pid:'
-            . (static::$_OS === \OS_TYPE_LINUX ? \posix_getpid() : 1) . ' ' . $msg, \FILE_APPEND | \LOCK_EX);
+
+        if (isset(static::$logFile)) {
+            $pid = DIRECTORY_SEPARATOR === '/' ? posix_getpid() : 1;
+            file_put_contents(static::$logFile, sprintf("%s pid:%d %s\n", date('Y-m-d H:i:s'), $pid, $msg), FILE_APPEND | LOCK_EX);
+
+            // Check the file size and truncate if it exceeds max size
+            if (!empty(static::$logFileMaxSize) && ($fileSize = filesize(static::$logFile)) > static::$logFileMaxSize) {
+                // Open files
+                $source = fopen(static::$logFile, 'r');
+
+                if (!$source) {
+                    return;
+                } else if (!flock($source, LOCK_EX)) {
+                    fclose($source);
+                    return;
+                }
+                
+                $newFile = static::$logFile . '.tmp';
+                $destination = fopen($newFile, 'w');
+
+                if (!$destination) {
+                    flock($source, LOCK_UN);
+                    fclose($source);
+                    return;
+                }
+
+                // Move to the halfway point in the source file
+                $halfwayPoint = (int)($fileSize / 2);
+                fseek($source, $halfwayPoint);
+
+                // Find the next newline character to ensure we don't cut in the middle of a line
+                while (($char = fgetc($source)) !== false) {
+                    if ($char === "\n") {
+                        break;
+                    }
+                }
+
+                // Copy the second half into the new file
+                while (!feof($source)) {
+                    fwrite($destination, fread($source, 8192)); // Read and write 8KB chunks
+                }
+
+                // Replace the old file with the new truncated file
+                rename($newFile, static::$logFile);
+                
+                // Close both files
+                flock($source, LOCK_UN);
+                fclose($source);
+                fclose($destination);
+            }
+        }
     }
 
     /**
      * Safe Echo.
+     *
      * @param string $msg
-     * @param bool   $decorated
-     * @return bool
+     * @param bool $decorated
+     * @return void
      */
-    public static function safeEcho($msg, $decorated = false)
+    public static function safeEcho(string $msg, bool $decorated = false): void
     {
-        $stream = static::outputStream();
-        if (!$stream) {
-            return false;
+        if ((static::$outputDecorated ?? false) && $decorated) {
+            $line = "\033[1A\n\033[K";
+            $white = "\033[47;30m";
+            $green = "\033[32;40m";
+            $end = "\033[0m";
+        } else {
+            $line = '';
+            $white = '';
+            $green = '';
+            $end = '';
         }
-        if (!$decorated) {
-            $line = $white = $green = $end = '';
-            if (static::$_outputDecorated) {
-                $line = "\033[1A\n\033[K";
-                $white = "\033[47;30m";
-                $green = "\033[32;40m";
-                $end = "\033[0m";
-            }
-            $msg = \str_replace(array('<n>', '<w>', '<g>'), array($line, $white, $green), $msg);
-            $msg = \str_replace(array('</n>', '</w>', '</g>'), $end, $msg);
-        } elseif (!static::$_outputDecorated) {
-            return false;
+
+        $msg = str_replace(['<n>', '<w>', '<g>'], [$line, $white, $green], $msg);
+        $msg = str_replace(['</n>', '</w>', '</g>'], $end, $msg);
+        // The stream is normally set up by runAll(), but safeEcho() is also reachable from plain
+        // client scripts. The resource check also handles a closed handle without another warning.
+        if (static::$outputStream === null) {
+            static::initStdOut();
         }
-        set_error_handler(function(){});
-        if (!feof($stream)) {
-            fwrite($stream, $msg);
-            fflush($stream);
+        set_error_handler(static fn (...$args): bool => true);
+        if (is_resource(self::$outputStream) && !feof(self::$outputStream)) {
+            fwrite(self::$outputStream, $msg);
+            fflush(self::$outputStream);
         }
         restore_error_handler();
-        return true;
     }
-
-    /**
-     * @param resource|null $stream
-     * @return bool|resource
-     */
-    private static function outputStream($stream = null)
-    {
-        if (!$stream) {
-            $stream = static::$_outputStream ? static::$_outputStream : \STDOUT;
-        }
-        if (!$stream || !\is_resource($stream) || 'stream' !== \get_resource_type($stream)) {
-            return false;
-        }
-        $stat = \fstat($stream);
-        if (!$stat) {
-            return false;
-        }
-        if (($stat['mode'] & 0170000) === 0100000) {
-            // file
-            static::$_outputDecorated = false;
-        } else {
-            static::$_outputDecorated =
-                static::$_OS === \OS_TYPE_LINUX &&
-                \function_exists('posix_isatty') &&
-                \posix_isatty($stream);
-        }
-        return static::$_outputStream = $stream;
-    }
-
-    /**
-     * Construct.
-     *
-     * @param string $socket_name
-     * @param array  $context_option
-     */
-    public function __construct($socket_name = '', array $context_option = array())
-    {
-        // Save all worker instances.
-        $this->workerId                    = \spl_object_hash($this);
-        static::$_workers[$this->workerId] = $this;
-        static::$_pidMap[$this->workerId]  = array();
-
-        // Get autoload root path.
-        $backtrace               = \debug_backtrace();
-        $this->_autoloadRootPath = \dirname($backtrace[0]['file']);
-        /* autoload handled by ThinkWebworker runtime */
-
-        // Context for socket.
-        if ($socket_name) {
-            $this->_socketName = $socket_name;
-            if (!isset($context_option['socket']['backlog'])) {
-                $context_option['socket']['backlog'] = static::DEFAULT_BACKLOG;
-            }
-            $this->_context = \stream_context_create($context_option);
-        }
-
-        // Turn reusePort on.
-        /*if (static::$_OS === \OS_TYPE_LINUX  // if linux
-            && \version_compare(\PHP_VERSION,'7.0.0', 'ge') // if php >= 7.0.0
-            && \version_compare(php_uname('r'), '3.9', 'ge') // if kernel >=3.9
-            && \strtolower(\php_uname('s')) !== 'darwin' // if not Mac OS
-            && strpos($socket_name,'unix') !== 0) { // if not unix socket
-
-            $this->reusePort = true;
-        }*/
-    }
-
 
     /**
      * Listen.
      *
-     * @throws Exception
+     * @param bool $autoAccept
+     * @return void
      */
-    public function listen()
+    public function listen(bool $autoAccept = true): void
     {
-        if (!$this->_socketName) {
+        if (!$this->socketName) {
             return;
         }
 
-        // Autoload.
-        /* autoload handled by ThinkWebworker runtime */
+        if (!$this->mainSocket) {
 
-        if (!$this->_mainSocket) {
-
-            $local_socket = $this->parseSocketAddress();
+            $localSocket = $this->parseSocketAddress();
 
             // Flag.
-            $flags = $this->transport === 'udp' ? \STREAM_SERVER_BIND : \STREAM_SERVER_BIND | \STREAM_SERVER_LISTEN;
-            $errno = 0;
-            $errmsg = '';
+            $flags = $this->transport === 'udp' ? STREAM_SERVER_BIND : STREAM_SERVER_BIND | STREAM_SERVER_LISTEN;
+            $errNo = 0;
+            $errMsg = '';
             // SO_REUSEPORT.
-            if ($this->reusePort) {
-                \stream_context_set_option($this->_context, 'socket', 'so_reuseport', 1);
+            if ($this->reusePort && DIRECTORY_SEPARATOR !== '\\') {
+                stream_context_set_option($this->socketContext, 'socket', 'so_reuseport', 1);
             }
 
             // Create an Internet or Unix domain server socket.
-            $this->_mainSocket = \stream_socket_server($local_socket, $errno, $errmsg, $flags, $this->_context);
-            if (!$this->_mainSocket) {
-                throw new Exception($errmsg);
+            $this->mainSocket = stream_socket_server($localSocket, $errNo, $errMsg, $flags, $this->socketContext);
+            if (!$this->mainSocket) {
+                throw new RuntimeException($errMsg);
             }
 
             if ($this->transport === 'ssl') {
-                \stream_socket_enable_crypto($this->_mainSocket, false);
+                stream_socket_enable_crypto($this->mainSocket, false);
             } elseif ($this->transport === 'unix') {
-                $socket_file = \substr($local_socket, 7);
+                $socketFile = substr($localSocket, 7);
                 if ($this->user) {
-                    \chown($socket_file, $this->user);
+                    chown($socketFile, $this->user);
                 }
                 if ($this->group) {
-                    \chgrp($socket_file, $this->group);
+                    chgrp($socketFile, $this->group);
                 }
             }
 
             // Try to open keepalive for tcp and disable Nagle algorithm.
-            if (\function_exists('socket_import_stream') && static::$_builtinTransports[$this->transport] === 'tcp') {
-                \set_error_handler(function(){});
-                $socket = \socket_import_stream($this->_mainSocket);
-                \socket_set_option($socket, \SOL_SOCKET, \SO_KEEPALIVE, 1);
-                \socket_set_option($socket, \SOL_TCP, \TCP_NODELAY, 1);
-                \restore_error_handler();
+            if (function_exists('socket_import_stream') && self::BUILD_IN_TRANSPORTS[$this->transport] === 'tcp') {
+                set_error_handler(static fn (...$args): bool => true);
+                $socket = socket_import_stream($this->mainSocket);
+                socket_set_option($socket, SOL_SOCKET, SO_KEEPALIVE, 1);
+                socket_set_option($socket, SOL_TCP, TCP_NODELAY, 1);
+                if (defined('TCP_KEEPIDLE') && defined('TCP_KEEPINTVL') && defined('TCP_KEEPCNT')) {
+                    socket_set_option($socket, SOL_TCP, TCP_KEEPIDLE, TcpConnection::TCP_KEEPALIVE_INTERVAL);
+                    socket_set_option($socket, SOL_TCP, TCP_KEEPINTVL, TcpConnection::TCP_KEEPALIVE_INTERVAL);
+                    socket_set_option($socket, SOL_TCP, TCP_KEEPCNT, 1);
+                }
+                restore_error_handler();
             }
 
             // Non blocking.
-            \stream_set_blocking($this->_mainSocket, false);
+            stream_set_blocking($this->mainSocket, false);
         }
 
-        $this->resumeAccept();
+        if ($autoAccept) {
+            $this->resumeAccept();
+        }
     }
 
     /**
@@ -2496,46 +2547,82 @@ class Worker
      *
      * @return void
      */
-    public function unlisten() {
+    public function unlisten(): void
+    {
         $this->pauseAccept();
-        if ($this->_mainSocket) {
-            \set_error_handler(function(){});
-            \fclose($this->_mainSocket);
-            \restore_error_handler();
-            $this->_mainSocket = null;
+        if ($this->mainSocket) {
+            set_error_handler(static fn (...$args): bool => true);
+            fclose($this->mainSocket);
+            restore_error_handler();
+            $this->mainSocket = null;
+        }
+    }
+
+    /**
+     * Check port available.
+     *
+     * @return void
+     */
+    protected static function checkPortAvailable(): void
+    {
+        foreach (static::$workers as $worker) {
+            $socketName = $worker->getSocketName();
+            if (DIRECTORY_SEPARATOR === '/'  // if linux
+                && static::$status === static::STATUS_STARTING // only for starting status
+                && $worker->transport === 'tcp' // if tcp socket
+                && !str_starts_with($socketName, 'unix') // if not unix socket
+                && !str_starts_with($socketName, 'udp')) { // if not udp socket
+
+                $address = parse_url($socketName);
+                if (isset($address['host']) && isset($address['port'])) {
+                    $address = "tcp://{$address['host']}:{$address['port']}";
+                    $server = null;
+                    set_error_handler(function ($code, $msg, ...$args) {
+                        throw new RuntimeException($msg);
+                    });
+                    $server = stream_socket_server($address, $code, $msg);
+                    if ($server) {
+                        fclose($server);
+                    }
+                    restore_error_handler();
+                }
+            }
         }
     }
 
     /**
      * Parse local socket address.
-     *
-     * @throws Exception
      */
-    protected function parseSocketAddress() {
-        if (!$this->_socketName) {
-            return;
+    protected function parseSocketAddress(): ?string
+    {
+        if (!$this->socketName) {
+            return null;
         }
         // Get the application layer communication protocol and listening address.
-        list($scheme, $address) = \explode(':', $this->_socketName, 2);
+        [$scheme, $address] = explode(':', $this->socketName, 2);
         // Check application layer protocol class.
-        if (!isset(static::$_builtinTransports[$scheme])) {
-            $scheme         = \ucfirst($scheme);
-            $this->protocol = \substr($scheme,0,1)==='\\' ? $scheme : 'Protocols\\' . $scheme;
-            if (!\class_exists($this->protocol)) {
-                $this->protocol = "\\ThinkWebworker\\Bridge\\Runtime\\Protocols\\$scheme";
-                if (!\class_exists($this->protocol)) {
-                    throw new Exception("class \\Protocols\\$scheme not exist");
+        if (!isset(self::BUILD_IN_TRANSPORTS[$scheme])) {
+            // Validate scheme contains only safe characters for class name resolution.
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9]*$/', $scheme)) {
+                throw new RuntimeException("Invalid protocol scheme '$scheme'");
+            }
+            $scheme = ucfirst($scheme);
+            $this->protocol = 'Protocols\\' . $scheme;
+            if (!class_exists($this->protocol)) {
+                $this->protocol = "ThinkWebworker\\Bridge\\Runtime\\Protocols\\$scheme";
+                if (!class_exists($this->protocol)) {
+                    throw new RuntimeException("class \\Protocols\\$scheme not exist");
                 }
             }
 
-            if (!isset(static::$_builtinTransports[$this->transport])) {
-                throw new Exception('Bad worker->transport ' . \var_export($this->transport, true));
+            if (!isset(self::BUILD_IN_TRANSPORTS[$this->transport])) {
+                throw new RuntimeException('Bad worker->transport ' . var_export($this->transport, true));
             }
-        } else {
+        } else if ($this->transport === 'tcp') {
             $this->transport = $scheme;
         }
         //local socket
-        return static::$_builtinTransports[$this->transport] . ":" . $address;
+        return self::BUILD_IN_TRANSPORTS[$this->transport] . ":" . $address;
     }
 
     /**
@@ -2543,11 +2630,11 @@ class Worker
      *
      * @return void
      */
-    public function pauseAccept()
+    public function pauseAccept(): void
     {
-        if (static::$globalEvent && false === $this->_pauseAccept && $this->_mainSocket) {
-            static::$globalEvent->del($this->_mainSocket, EventInterface::EV_READ);
-            $this->_pauseAccept = true;
+        if (static::$globalEvent !== null && !$this->pauseAccept && $this->mainSocket !== null) {
+            static::$globalEvent->offReadable($this->mainSocket);
+            $this->pauseAccept = true;
         }
     }
 
@@ -2556,16 +2643,16 @@ class Worker
      *
      * @return void
      */
-    public function resumeAccept()
+    public function resumeAccept(): void
     {
         // Register a listener to be notified when server socket is ready to read.
-        if (static::$globalEvent && true === $this->_pauseAccept && $this->_mainSocket) {
+        if (static::$globalEvent !== null && ($this->pauseAccept === null || $this->pauseAccept === true) && $this->mainSocket !== null) {
             if ($this->transport !== 'udp') {
-                static::$globalEvent->add($this->_mainSocket, EventInterface::EV_READ, array($this, 'acceptConnection'));
+                static::$globalEvent->onReadable($this->mainSocket, $this->acceptTcpConnection(...));
             } else {
-                static::$globalEvent->add($this->_mainSocket, EventInterface::EV_READ, array($this, 'acceptUdpConnection'));
+                static::$globalEvent->onReadable($this->mainSocket, $this->acceptUdpConnection(...));
             }
-            $this->_pauseAccept = false;
+            $this->pauseAccept = false;
         }
     }
 
@@ -2574,71 +2661,82 @@ class Worker
      *
      * @return string
      */
-    public function getSocketName()
+    public function getSocketName(): string
     {
-        return $this->_socketName ? \lcfirst($this->_socketName) : 'none';
+        return $this->socketName ? lcfirst($this->socketName) : 'none';
     }
 
     /**
      * Run worker instance.
      *
      * @return void
-     * @throws Exception
+     * @throws Throwable
      */
-    public function run()
+    public function run(): void
     {
-        $this->listen();
+        $this->listen(!$this->onWorkerStart);
+
+        if (!$this->onWorkerStart) {
+            return;
+        }
 
         // Try to emit onWorkerStart callback.
-        if ($this->onWorkerStart) {
+        $callback = function() {
             try {
-                \call_user_func($this->onWorkerStart, $this);
-            } catch (\Exception $e) {
+                ($this->onWorkerStart)($this);
+            } catch (Throwable $e) {
                 // Avoid rapid infinite loop exit.
                 sleep(1);
                 static::stopAll(250, $e);
-            } catch (\Error $e) {
-                // Avoid rapid infinite loop exit.
-                sleep(1);
-                static::stopAll(250, $e);
+            } finally {
+                if ($this->pauseAccept === null) {
+                    $this->resumeAccept();
+                }
+                Context::destroy();
             }
-        }
+        };
+
+        match (Worker::$eventLoopClass) {
+            Swoole::class,
+            Swow::class,
+            Fiber::class => Coroutine::create($callback),
+    
+            default => (new \Fiber($callback))->start(),
+        };
     }
 
     /**
      * Stop current worker instance.
      *
+     * @param bool $force
      * @return void
      */
-    public function stop()
+    public function stop(bool $force = true): void
     {
+        if ($this->stopping === true) {
+            return;
+        }
         // Try to emit onWorkerStop callback.
         if ($this->onWorkerStop) {
             try {
-                \call_user_func($this->onWorkerStop, $this);
-            } catch (\Exception $e) {
-                static::stopAll(250, $e);
-            } catch (\Error $e) {
-                static::stopAll(250, $e);
+                ($this->onWorkerStop)($this);
+            } catch (Throwable $e) {
+                static::log($e);
             }
         }
         // Remove listener for server socket.
         $this->unlisten();
         // Close all connections for the worker.
-        if (!static::$_gracefulStop) {
+        if (!static::getGracefulStop()) {
             foreach ($this->connections as $connection) {
-                $connection->close();
+                if ($force || !$connection->getRecvBufferQueueSize()) {
+                    $connection->close();
+                }
             }
         }
-        // Remove worker.
-        foreach(static::$_workers as $key => $one_worker) {
-            if ($one_worker->workerId === $this->workerId) {
-                unset(static::$_workers[$key]);
-            }
-        }
-
         // Clear callback.
         $this->onMessage = $this->onClose = $this->onError = $this->onBufferDrain = $this->onBufferFull = null;
+        $this->stopping  = true;
     }
 
     /**
@@ -2647,37 +2745,35 @@ class Worker
      * @param resource $socket
      * @return void
      */
-    public function acceptConnection($socket)
+    public function acceptTcpConnection(mixed $socket): void
     {
         // Accept a connection on server socket.
-        \set_error_handler(function(){});
-        $new_socket = \stream_socket_accept($socket, 0, $remote_address);
-        \restore_error_handler();
+        set_error_handler(static fn (...$args): bool => true);
+        $newSocket = stream_socket_accept($socket, 0, $remoteAddress);
+        restore_error_handler();
 
         // Thundering herd.
-        if (!$new_socket) {
+        if (!$newSocket) {
             return;
         }
 
         // TcpConnection.
-        $connection                         = new TcpConnection($new_socket, $remote_address);
+        $connection = new TcpConnection(static::$globalEvent, $newSocket, $remoteAddress);
         $this->connections[$connection->id] = $connection;
-        $connection->worker                 = $this;
-        $connection->protocol               = $this->protocol;
-        $connection->transport              = $this->transport;
-        $connection->onMessage              = $this->onMessage;
-        $connection->onClose                = $this->onClose;
-        $connection->onError                = $this->onError;
-        $connection->onBufferDrain          = $this->onBufferDrain;
-        $connection->onBufferFull           = $this->onBufferFull;
+        $connection->worker = $this;
+        $connection->protocol = $this->protocol;
+        $connection->transport = $this->transport;
+        $connection->onMessage = $this->onMessage;
+        $connection->onClose = $this->onClose;
+        $connection->onError = $this->onError;
+        $connection->onBufferDrain = $this->onBufferDrain;
+        $connection->onBufferFull = $this->onBufferFull;
 
         // Try to emit onConnect callback.
         if ($this->onConnect) {
             try {
-                \call_user_func($this->onConnect, $connection);
-            } catch (\Exception $e) {
-                static::stopAll(250, $e);
-            } catch (\Error $e) {
+                ($this->onConnect)($connection);
+            } catch (Throwable $e) {
                 static::stopAll(250, $e);
             }
         }
@@ -2687,75 +2783,76 @@ class Worker
      * For udp package.
      *
      * @param resource $socket
-     * @return bool
+     * @return void
      */
-    public function acceptUdpConnection($socket)
+    public function acceptUdpConnection(mixed $socket): void
     {
-        \set_error_handler(function(){});
-        $recv_buffer = \stream_socket_recvfrom($socket, static::MAX_UDP_PACKAGE_SIZE, 0, $remote_address);
-        \restore_error_handler();
-        if (false === $recv_buffer || empty($remote_address)) {
-            return false;
+        set_error_handler(static fn (...$args): bool => true);
+        $recvBuffer = stream_socket_recvfrom($socket, UdpConnection::MAX_UDP_PACKAGE_SIZE, 0, $remoteAddress);
+        restore_error_handler();
+        if (false === $recvBuffer || empty($remoteAddress)) {
+            return;
         }
         // UdpConnection.
-        $connection           = new UdpConnection($socket, $remote_address);
+        $connection = new UdpConnection($socket, $remoteAddress);
         $connection->protocol = $this->protocol;
-        if ($this->onMessage) {
+        $messageCallback = $this->onMessage;
+        if ($messageCallback) {
             try {
                 if ($this->protocol !== null) {
-                    /** @var \ThinkWebworker\Bridge\Runtime\Protocols\ProtocolInterface $parser */
                     $parser = $this->protocol;
-                    if ($parser && \method_exists($parser, 'input')) {
-                        while ($recv_buffer !== '') {
-                            $len = $parser::input($recv_buffer, $connection);
-                            if ($len === 0)
-                                return true;
-                            $package = \substr($recv_buffer, 0, $len);
-                            $recv_buffer = \substr($recv_buffer, $len);
+                    if ($parser && method_exists($parser, 'input')) {
+                        while ($recvBuffer !== '') {
+                            $len = $parser::input($recvBuffer, $connection);
+                            if ($len === 0) {
+                                return;
+                            }
+                            $package = substr($recvBuffer, 0, $len);
+                            $recvBuffer = substr($recvBuffer, $len);
                             $data = $parser::decode($package, $connection);
-                            if ($data === false)
+                            if ($data === false) {
                                 continue;
-                            \call_user_func($this->onMessage, $connection, $data);
+                            }
+                            $messageCallback($connection, $data);
                         }
                     } else {
-                        $data = $parser::decode($recv_buffer, $connection);
+                        $data = $parser::decode($recvBuffer, $connection);
                         // Discard bad packets.
-                        if ($data === false)
-                            return true;
-                        \call_user_func($this->onMessage, $connection, $data);
+                        if ($data === false) {
+                            return;
+                        }
+                        $messageCallback($connection, $data);
                     }
                 } else {
-                    \call_user_func($this->onMessage, $connection, $recv_buffer);
+                    $messageCallback($connection, $recvBuffer);
                 }
-                ++ConnectionInterface::$statistics['total_request'];
-            } catch (\Exception $e) {
-                static::stopAll(250, $e);
-            } catch (\Error $e) {
+                ConnectionInterface::$statistics['total_request']++;
+            } catch (Throwable $e) {
                 static::stopAll(250, $e);
             }
         }
-        return true;
     }
 
     /**
      * Check master process is alive
      *
-     * @param int $master_pid
+     * @param int $masterPid
      * @return bool
      */
-    protected static function checkMasterIsAlive($master_pid)
+    protected static function checkMasterIsAlive(int $masterPid): bool
     {
-        if (empty($master_pid)) {
+        if (empty($masterPid)) {
             return false;
         }
 
-        $master_is_alive = $master_pid && \posix_kill((int) $master_pid, 0) && \posix_getpid() !== $master_pid;
-        if (!$master_is_alive) {
+        $masterIsAlive = posix_kill($masterPid, 0) && posix_getpid() !== $masterPid;
+        if (!$masterIsAlive) {
+            static::log("Master pid:$masterPid is not alive");
             return false;
         }
 
-        $cmdline = "/proc/{$master_pid}/cmdline";
-        if (!is_readable($cmdline) || empty(static::$processTitle)) {
+        $cmdline = "/proc/$masterPid/cmdline";
+        if (!is_readable($cmdline)) {
             return true;
         }
 
@@ -2764,6 +2861,16 @@ class Worker
             return true;
         }
 
-        return stripos($content, static::$processTitle) !== false || stripos($content, 'php') !== false;
+        return str_contains($content, 'WorkerMan') || str_contains($content, 'php');
+    }
+
+    /**
+     * If worker is running.
+     *
+     * @return bool
+     */
+    public static function isRunning(): bool
+    {
+        return Worker::$status !== Worker::STATUS_INITIAL;
     }
 }

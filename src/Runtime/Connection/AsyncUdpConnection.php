@@ -11,11 +11,29 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Connection;
 
-use ThinkWebworker\Bridge\Runtime\Events\EventInterface;
+use Exception;
+use RuntimeException;
+use Throwable;
+use ThinkWebworker\Bridge\Runtime\Protocols\ProtocolInterface;
 use ThinkWebworker\Bridge\Runtime\Worker;
-use \Exception;
+use function class_exists;
+use function is_resource;
+use function explode;
+use function fclose;
+use function stream_context_create;
+use function stream_set_blocking;
+use function stream_socket_client;
+use function stream_socket_recvfrom;
+use function stream_socket_sendto;
+use function strlen;
+use function substr;
+use function ucfirst;
+use const STREAM_CLIENT_CONNECT;
 
 /**
  * AsyncUdpConnection.
@@ -25,14 +43,14 @@ class AsyncUdpConnection extends UdpConnection
     /**
      * Emitted when socket connection is successfully established.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onConnect = null;
 
     /**
      * Emitted when socket connection closed.
      *
-     * @var callable
+     * @var ?callable
      */
     public $onClose = null;
 
@@ -41,122 +59,121 @@ class AsyncUdpConnection extends UdpConnection
      *
      * @var bool
      */
-    protected $connected = false;
+    protected bool $connected = false;
 
     /**
      * Context option.
      *
      * @var array
      */
-    protected $_contextOption = null;
+    protected array $contextOption = [];
 
     /**
      * Construct.
      *
-     * @param string $remote_address
-     * @throws Exception
+     * @param string $remoteAddress
+     * @throws Throwable
      */
-    public function __construct($remote_address, $context_option = null)
+    public function __construct($remoteAddress, $contextOption = [])
     {
         // Get the application layer communication protocol and listening address.
-        list($scheme, $address) = \explode(':', $remote_address, 2);
+        [$scheme, $address] = explode(':', $remoteAddress, 2);
         // Check application layer protocol class.
         if ($scheme !== 'udp') {
-            $scheme         = \ucfirst($scheme);
+            // Validate scheme contains only safe characters for class name resolution.
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9]*$/', $scheme)) {
+                throw new RuntimeException("Invalid protocol scheme '$scheme'");
+            }
+            $scheme = ucfirst($scheme);
             $this->protocol = '\\Protocols\\' . $scheme;
-            if (!\class_exists($this->protocol)) {
+            if (!class_exists($this->protocol)) {
                 $this->protocol = "\\ThinkWebworker\Bridge\Runtime\\Protocols\\$scheme";
-                if (!\class_exists($this->protocol)) {
-                    throw new Exception("class \\Protocols\\$scheme not exist");
+                if (!class_exists($this->protocol)) {
+                    throw new RuntimeException("class \\Protocols\\$scheme not exist");
                 }
             }
         }
-        
-        $this->_remoteAddress = \substr($address, 2);
-        $this->_contextOption = $context_option;
+
+        $this->remoteAddress = substr($address, 2);
+        $this->contextOption = $contextOption;
     }
-    
+
     /**
      * For udp package.
      *
      * @param resource $socket
-     * @return bool
+     * @return void
      */
-    public function baseRead($socket)
+    public function baseRead($socket): void
     {
-        $recv_buffer = \stream_socket_recvfrom($socket, Worker::MAX_UDP_PACKAGE_SIZE, 0, $remote_address);
-        if (false === $recv_buffer || empty($remote_address)) {
-            return false;
+        $recvBuffer = stream_socket_recvfrom($socket, static::MAX_UDP_PACKAGE_SIZE, 0, $remoteAddress);
+        if (false === $recvBuffer || empty($remoteAddress)) {
+            return;
         }
-        
+
         if ($this->onMessage) {
             if ($this->protocol) {
-                $parser      = $this->protocol;
-                $recv_buffer = $parser::decode($recv_buffer, $this);
+                $recvBuffer = $this->protocol::decode($recvBuffer, $this);
             }
             ++ConnectionInterface::$statistics['total_request'];
             try {
-                \call_user_func($this->onMessage, $this, $recv_buffer);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
+                ($this->onMessage)($this, $recvBuffer);
+            } catch (Throwable $e) {
+                $this->error($e);
             }
         }
-        return true;
     }
 
-    /**
-     * Sends data on the connection.
-     *
-     * @param string $send_buffer
-     * @param bool   $raw
-     * @return void|boolean
-     */
-    public function send($send_buffer, $raw = false)
-    {
-        if (false === $raw && $this->protocol) {
-            $parser      = $this->protocol;
-            $send_buffer = $parser::encode($send_buffer, $this);
-            if ($send_buffer === '') {
-                return;
-            }
-        }
-        if ($this->connected === false) {
-            $this->connect();
-        }
-        return \strlen($send_buffer) === \stream_socket_sendto($this->_socket, $send_buffer, 0);
-    }
-    
-    
     /**
      * Close connection.
      *
      * @param mixed $data
      * @param bool $raw
-     *
-     * @return bool
+     * @return void
      */
-    public function close($data = null, $raw = false)
+    public function close(mixed $data = null, bool $raw = false): void
     {
         if ($data !== null) {
             $this->send($data, $raw);
         }
-        Worker::$globalEvent->del($this->_socket, EventInterface::EV_READ);
-        \fclose($this->_socket);
+        if ($this->eventLoop) {
+            $this->eventLoop->offReadable($this->socket);
+        }
+        if (is_resource($this->socket)) {
+            fclose($this->socket);
+        }
+        $this->socket = null; // intentionally nullable to mark closed state
         $this->connected = false;
         // Try to emit onClose callback.
         if ($this->onClose) {
             try {
-                \call_user_func($this->onClose, $this);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
+                ($this->onClose)($this);
+            } catch (Throwable $e) {
+                $this->error($e);
             }
         }
-        $this->onConnect = $this->onMessage = $this->onClose = null;
-        return true;
+        $this->onConnect = $this->onMessage = $this->onClose = $this->eventLoop = $this->errorHandler = null;
+    }
+
+    /**
+     * Sends data on the connection.
+     *
+     * @param mixed $sendBuffer
+     * @param bool $raw
+     * @return bool|null
+     */
+    public function send(mixed $sendBuffer, bool $raw = false): bool|null
+    {
+        if (false === $raw && $this->protocol) {
+            $sendBuffer = $this->protocol::encode($sendBuffer, $this);
+            if ($sendBuffer === '') {
+                return null;
+            }
+        }
+        if ($this->connected === false) {
+            $this->connect();
+        }
+        return strlen($sendBuffer) === stream_socket_sendto($this->socket, $sendBuffer);
     }
 
     /**
@@ -164,40 +181,42 @@ class AsyncUdpConnection extends UdpConnection
      *
      * @return void
      */
-    public function connect()
+    public function connect(): void
     {
         if ($this->connected === true) {
             return;
         }
-        if ($this->_contextOption) {
-            $context = \stream_context_create($this->_contextOption);
-            $this->_socket = \stream_socket_client("udp://{$this->_remoteAddress}", $errno, $errmsg,
-                30, \STREAM_CLIENT_CONNECT, $context);
+
+        $this->eventLoop ??= Worker::getEventLoop();
+
+        if ($this->contextOption) {
+            $context = stream_context_create($this->contextOption);
+            $this->socket = stream_socket_client("udp://$this->remoteAddress", $errno, $errmsg,
+                30, STREAM_CLIENT_CONNECT, $context);
         } else {
-            $this->_socket = \stream_socket_client("udp://{$this->_remoteAddress}", $errno, $errmsg);
+            $this->socket = stream_socket_client("udp://$this->remoteAddress", $errno, $errmsg);
         }
 
-        if (!$this->_socket) {
-            Worker::safeEcho(new \Exception($errmsg));
+        if (!$this->socket) {
+            Worker::safeEcho((string)(new Exception($errmsg)));
+            $this->eventLoop = null;
             return;
         }
-        
-        \stream_set_blocking($this->_socket, false);
-        
+
+        $this->eventLoop ??= Worker::getEventLoop();
+
+        stream_set_blocking($this->socket, false);
         if ($this->onMessage) {
-            Worker::$globalEvent->add($this->_socket, EventInterface::EV_READ, array($this, 'baseRead'));
+            $this->eventLoop->onReadable($this->socket, $this->baseRead(...));
         }
         $this->connected = true;
         // Try to emit onConnect callback.
         if ($this->onConnect) {
             try {
-                \call_user_func($this->onConnect, $this);
-            } catch (\Exception $e) {
-                Worker::stopAll(250, $e);
-            } catch (\Error $e) {
-                Worker::stopAll(250, $e);
+                ($this->onConnect)($this);
+            } catch (Throwable $e) {
+                $this->error($e);
             }
         }
     }
-
 }

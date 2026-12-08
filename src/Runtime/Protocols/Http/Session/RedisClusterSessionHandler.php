@@ -12,35 +12,48 @@
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
 
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http\Session;
 
-use ThinkWebworker\Bridge\Runtime\Protocols\Http\Session;
+use Redis;
+use RedisCluster;
+use RedisClusterException;
+use RedisException;
 
 class RedisClusterSessionHandler extends RedisSessionHandler
 {
-    public function __construct($config)
+    /**
+     * @param array $config
+     * @throws RedisClusterException
+     * @throws RedisException
+     */
+    public function __construct(array $config)
     {
-        $timeout = isset($config['timeout']) ? $config['timeout'] : 2;
-        $read_timeout = isset($config['read_timeout']) ? $config['read_timeout'] : $timeout;
-        $persistent = isset($config['persistent']) ? $config['persistent'] : false;
-        $auth = isset($config['auth']) ? $config['auth'] : '';
-        if ($auth) {
-            $this->_redis = new \RedisCluster(null, $config['host'], $timeout, $read_timeout, $persistent, $auth);
-        } else {
-            $this->_redis = new \RedisCluster(null, $config['host'], $timeout, $read_timeout, $persistent);
-        }
-        if (empty($config['prefix'])) {
-            $config['prefix'] = 'redis_session_';
-        }
-        $this->_redis->setOption(\Redis::OPT_PREFIX, $config['prefix']);
+        parent::__construct($config);
     }
 
     /**
-     * {@inheritdoc}
+     * Create redis connection.
+     * @param array $config
+     * @return Redis|RedisCluster
+     * @throws RedisClusterException
      */
-    public function read($session_id)
+    protected function createRedisConnection(array $config): Redis|RedisCluster
     {
-        return $this->_redis->get($session_id);
+        $timeout = $config['timeout'] ?? 2;
+        $readTimeout = $config['read_timeout'] ?? $timeout;
+        $persistent = $config['persistent'] ?? false;
+        $auth = $config['auth'] ?? '';
+        $args = [null, $config['host'], $timeout, $readTimeout, $persistent];
+        if ($auth) {
+            $args[] = $auth;
+        }
+        $redis = new RedisCluster(...$args);
+        if (empty($config['prefix'])) {
+            $config['prefix'] = 'redis_session_';
+        }
+        $redis->setOption(Redis::OPT_PREFIX, $config['prefix']);
+        return $redis;
     }
-
 }

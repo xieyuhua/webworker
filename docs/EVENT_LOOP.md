@@ -1,6 +1,6 @@
 # 事件循环驱动与 Swoole 支持
 
-本文说明运行时底层（基于 Workerman 4.1）如何选择网络事件循环驱动，以及如何启用 Swoole 驱动。
+本文说明运行时底层（基于 Workerman 5.2）如何选择网络事件循环驱动，以及如何启用 Swoole 驱动。
 
 ## 1. 概念澄清
 
@@ -20,7 +20,7 @@
 | `auto`（默认） | — | 依次探测 swoole→event→ev→libevent，都没有则用 select |
 
 > 选择逻辑见 `src/Runtime/Worker.php::getEventLoopName()` 与本项目 `src/Bootstrap.php::configureEventLoop()`。
-> 注意：上游 Workerman 4.1.17 的默认可用列表里**没有 swoole**，本项目已补齐，因此 `--event-loop=swoole` 可显式选中。
+> 注意：Workerman 5.x 已内置 `Events/Swoole.php`、`Events/Ev.php`、`Events/Fiber.php`、`Events/Swow.php`，本项目显式指定 `--event-loop=swoole` 即可选中（v4 时代上游默认列表缺少 swoole，本项目曾补齐）。
 
 ## 3. Swoole 版本如何选择（按代码判断）
 

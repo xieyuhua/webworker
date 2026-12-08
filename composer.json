@@ -6,7 +6,7 @@
     "require": {
         "php": ">=8.0",
         "ext-fileinfo": "*",
-        "workerman/workerman": "^4.1"
+        "workerman/workerman": "^5.2"
     },
     "autoload": {
         "psr-4": {

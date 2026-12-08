@@ -414,18 +414,24 @@ class Bootstrap
     protected static function configureEventLoop(string $driver): void
     {
         $ns = '\\ThinkWebworker\\Bridge\\Runtime\\Events\\';
+        // Workerman 5.x 提供的驱动: select / event / ev / swoole / swow / fiber
+        // 注: v5 已移除旧版 Libevent 驱动
         $map = [
-            'select'   => $ns . 'Select',
-            'event'    => $ns . 'Event',      // 需 ext-event
-            'ev'       => $ns . 'Ev',         // 需 ext-ev
-            'libevent' => $ns . 'Libevent',   // 需 ext-libevent
-            'swoole'   => $ns . 'Swoole',     // 需 ext-swoole
+            'select' => $ns . 'Select',
+            'event'  => $ns . 'Event',    // 需 ext-event
+            'ev'     => $ns . 'Ev',       // 需 ext-ev
+            'swoole' => $ns . 'Swoole',   // 需 ext-swoole
+            'swow'   => $ns . 'Swow',     // 需 ext-swow
+            'fiber'  => $ns . 'Fiber',    // 需 revolt/event-loop
         ];
 
         $driver = strtolower(trim($driver));
+        if ($driver === 'libevent') {
+            static::fail('Workerman 5 已移除 libevent 驱动, 请改用 --event-loop=select 或 event。');
+        }
         if ($driver === '' || $driver === 'auto') {
-            // auto: 依次探测高性能扩展, 都没有则 Select(与原生 getEventLoopName 行为一致)
-            foreach (['swoole' => 'swoole', 'event' => 'event', 'ev' => 'ev', 'libevent' => 'libevent'] as $name => $ext) {
+            // auto: 依次探测高性能扩展, 都没有则 Select
+            foreach (['swoole' => 'swoole', 'event' => 'event', 'ev' => 'ev', 'swow' => 'swow'] as $name => $ext) {
                 if (extension_loaded($ext) && class_exists($map[$name])) {
                     $driver = $name;
                     break;
@@ -437,11 +443,11 @@ class Bootstrap
         }
 
         if (!isset($map[$driver])) {
-            static::fail('未知的事件循环驱动: ' . $driver . ' (可选: auto|select|event|ev|libevent|swoole)');
+            static::fail('未知的事件循环驱动: ' . $driver . ' (可选: auto|select|event|ev|swoole|swow|fiber)');
         }
 
         // 校验扩展
-        $needExt = ['event' => 'event', 'ev' => 'ev', 'libevent' => 'libevent', 'swoole' => 'swoole'];
+        $needExt = ['event' => 'event', 'ev' => 'ev', 'swoole' => 'swoole', 'swow' => 'swow'];
         if (isset($needExt[$driver]) && !extension_loaded($needExt[$driver])) {
             static::fail('事件循环驱动 "' . $driver . '" 需要 PHP 扩展 "' . $needExt[$driver] . '", 但当前内嵌 PHP 未包含。'
                 . ($driver === 'swoole'

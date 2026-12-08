@@ -12,13 +12,25 @@
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
 
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http;
 
+use Exception;
+use RuntimeException;
+use Throwable;
+use ThinkWebworker\Bridge\Runtime\Protocols\Http\Session\FileSessionHandler;
 use ThinkWebworker\Bridge\Runtime\Protocols\Http\Session\SessionHandlerInterface;
+use function array_key_exists;
+use function ini_get;
+use function is_array;
+use function is_scalar;
+use function random_int;
+use function session_get_cookie_params;
 
 /**
  * Class Session
- * @package Workerman\Protocols\Http
+ * @package ThinkWebworker\Bridge\Runtime\Protocols\Http
  */
 class Session
 {
@@ -27,134 +39,133 @@ class Session
      *
      * @var string
      */
-    protected static $_handlerClass = '\ThinkWebworker\Bridge\Runtime\Protocols\Http\Session\FileSessionHandler';
+    protected static string $handlerClass = FileSessionHandler::class;
 
     /**
      * Parameters of __constructor for session handler class.
      *
-     * @var null
+     * @var mixed
      */
-    protected static $_handlerConfig = null;
+    protected static mixed $handlerConfig = null;
 
     /**
      * Session name.
      *
      * @var string
      */
-    public static $name = 'PHPSID';
+    public static string $name = 'PHPSID';
 
     /**
      * Auto update timestamp.
      *
      * @var bool
      */
-    public static $autoUpdateTimestamp = false;
+    public static bool $autoUpdateTimestamp = false;
 
     /**
      * Session lifetime.
      *
      * @var int
      */
-    public static $lifetime = 1440;
+    public static int $lifetime = 1440;
 
     /**
      * Cookie lifetime.
      *
      * @var int
      */
-    public static $cookieLifetime = 1440;
+    public static int $cookieLifetime = 1440;
 
     /**
      * Session cookie path.
      *
      * @var string
      */
-    public static $cookiePath = '/';
+    public static string $cookiePath = '/';
 
     /**
      * Session cookie domain.
      *
      * @var string
      */
-    public static $domain = '';
+    public static string $domain = '';
 
     /**
      * HTTPS only cookies.
      *
      * @var bool
      */
-    public static $secure = false;
+    public static bool $secure = false;
 
     /**
      * HTTP access only.
      *
      * @var bool
      */
-    public static $httpOnly = true;
+    public static bool $httpOnly = true;
 
     /**
      * Same-site cookies.
      *
      * @var string
      */
-    public static $sameSite = '';
+    public static string $sameSite = '';
 
     /**
      * Gc probability.
      *
      * @var int[]
      */
-    public static $gcProbability = [1, 1000];
+    public static array $gcProbability = [1, 20000];
 
     /**
      * Session handler instance.
      *
-     * @var SessionHandlerInterface
+     * @var ?SessionHandlerInterface
      */
-    protected static $_handler = null;
+    protected static ?SessionHandlerInterface $handler = null;
 
     /**
      * Session data.
      *
      * @var array
      */
-    protected $_data = [];
+    protected mixed $data = [];
 
     /**
      * Session changed and need to save.
      *
      * @var bool
      */
-    protected $_needSave = false;
+    protected bool $needSave = false;
 
     /**
      * Session id.
      *
-     * @var null
+     * @var string
      */
-    protected $_sessionId = null;
+    protected string $sessionId;
 
     /**
      * Is safe.
      *
      * @var bool
      */
-    protected $_isSafe = true;
+    protected bool $isSafe = true;
 
     /**
      * Session constructor.
      *
-     * @param string $session_id
+     * @param string $sessionId
      */
-    public function __construct($session_id)
+    public function __construct(string $sessionId)
     {
-        static::checkSessionId($session_id);
-        if (static::$_handler === null) {
+        if (static::$handler === null) {
             static::initHandler();
         }
-        $this->_sessionId = $session_id;
-        if ($data = static::$_handler->read($session_id)) {
-            $this->_data = \unserialize($data);
+        $this->sessionId = $sessionId;
+        if ($data = static::$handler->read($sessionId)) {
+            $this->data = $this->safeDeserialize($data);
         }
     }
 
@@ -163,21 +174,21 @@ class Session
      *
      * @return string
      */
-    public function getId()
+    public function getId(): string
     {
-        return $this->_sessionId;
+        return $this->sessionId;
     }
 
     /**
      * Get session.
      *
      * @param string $name
-     * @param mixed|null $default
-     * @return mixed|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function get($name, $default = null)
+    public function get(string $name, mixed $default = null): mixed
     {
-        return isset($this->_data[$name]) ? $this->_data[$name] : $default;
+        return $this->data[$name] ?? $default;
     }
 
     /**
@@ -186,10 +197,10 @@ class Session
      * @param string $name
      * @param mixed $value
      */
-    public function set($name, $value)
+    public function set(string $name, mixed $value): void
     {
-        $this->_data[$name] = $value;
-        $this->_needSave = true;
+        $this->data[$name] = $value;
+        $this->needSave = true;
     }
 
     /**
@@ -197,20 +208,20 @@ class Session
      *
      * @param string $name
      */
-    public function delete($name)
+    public function delete(string $name): void
     {
-        unset($this->_data[$name]);
-        $this->_needSave = true;
+        unset($this->data[$name]);
+        $this->needSave = true;
     }
 
     /**
      * Retrieve and delete an item from the session.
      *
      * @param string $name
-     * @param mixed|null $default
-     * @return mixed|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function pull($name, $default = null)
+    public function pull(string $name, mixed $default = null): mixed
     {
         $value = $this->get($name, $default);
         $this->delete($name);
@@ -220,39 +231,37 @@ class Session
     /**
      * Store data in the session.
      *
-     * @param string|array $key
-     * @param mixed|null $value
+     * @param array|string $key
+     * @param mixed $value
      */
-    public function put($key, $value = null)
+    public function put(array|string $key, mixed $value = null): void
     {
-        if (!\is_array($key)) {
+        if (!is_array($key)) {
             $this->set($key, $value);
             return;
         }
 
         foreach ($key as $k => $v) {
-            $this->_data[$k] = $v;
+            $this->data[$k] = $v;
         }
-        $this->_needSave = true;
+        $this->needSave = true;
     }
 
     /**
      * Remove a piece of data from the session.
      *
-     * @param string $name
+     * @param array|string $name
      */
-    public function forget($name)
+    public function forget(array|string $name): void
     {
-        if (\is_scalar($name)) {
+        if (is_scalar($name)) {
             $this->delete($name);
             return;
         }
-        if (\is_array($name)) {
-            foreach ($name as $key) {
-                unset($this->_data[$key]);
-            }
+        foreach ($name as $key) {
+            unset($this->data[$key]);
         }
-        $this->_needSave = true;
+        $this->needSave = true;
     }
 
     /**
@@ -260,9 +269,9 @@ class Session
      *
      * @return array
      */
-    public function all()
+    public function all(): array
     {
-        return $this->_data;
+        return $this->data;
     }
 
     /**
@@ -270,10 +279,10 @@ class Session
      *
      * @return void
      */
-    public function flush()
+    public function flush(): void
     {
-        $this->_needSave = true;
-        $this->_data = [];
+        $this->needSave = true;
+        $this->data = [];
     }
 
     /**
@@ -282,9 +291,9 @@ class Session
      * @param string $name
      * @return bool
      */
-    public function has($name)
+    public function has(string $name): bool
     {
-        return isset($this->_data[$name]);
+        return isset($this->data[$name]);
     }
 
     /**
@@ -293,9 +302,9 @@ class Session
      * @param string $name
      * @return bool
      */
-    public function exists($name)
+    public function exists(string $name): bool
     {
-        return \array_key_exists($name, $this->_data);
+        return array_key_exists($name, $this->data);
     }
 
     /**
@@ -303,18 +312,18 @@ class Session
      *
      * @return void
      */
-    public function save()
+    public function save(): void
     {
-        if ($this->_needSave) {
-            if (empty($this->_data)) {
-                static::$_handler->destroy($this->_sessionId);
+        if ($this->needSave) {
+            if (empty($this->data)) {
+                static::$handler->destroy($this->sessionId);
             } else {
-                static::$_handler->write($this->_sessionId, \serialize($this->_data));
+                static::$handler->write($this->sessionId, serialize($this->data));
             }
         } elseif (static::$autoUpdateTimestamp) {
-            static::refresh();
+            $this->refresh();
         }
-        $this->_needSave = false;
+        $this->needSave = false;
     }
 
     /**
@@ -322,9 +331,9 @@ class Session
      *
      * @return bool
      */
-    public function refresh()
+    public function refresh(): bool
     {
-        static::$_handler->updateTimestamp($this->getId());
+        return static::$handler->updateTimestamp($this->getId());
     }
 
     /**
@@ -332,40 +341,40 @@ class Session
      *
      * @return void
      */
-    public static function init()
+    public static function init(): void
     {
-        if (($gc_probability = (int)\ini_get('session.gc_probability')) && ($gc_divisor = (int)\ini_get('session.gc_divisor'))) {
-            static::$gcProbability = [$gc_probability, $gc_divisor];
+        if (($gcProbability = (int)ini_get('session.gc_probability')) && ($gcDivisor = (int)ini_get('session.gc_divisor'))) {
+            static::$gcProbability = [$gcProbability, $gcDivisor];
         }
 
-        if ($gc_max_life_time = \ini_get('session.gc_maxlifetime')) {
-            self::$lifetime = (int)$gc_max_life_time;
+        if ($gcMaxLifeTime = ini_get('session.gc_maxlifetime')) {
+            self::$lifetime = (int)$gcMaxLifeTime;
         }
 
-        $session_cookie_params = \session_get_cookie_params();
-        static::$cookieLifetime = $session_cookie_params['lifetime'];
-        static::$cookiePath = $session_cookie_params['path'];
-        static::$domain = $session_cookie_params['domain'];
-        static::$secure = $session_cookie_params['secure'];
-        static::$httpOnly = $session_cookie_params['httponly'];
+        $sessionCookieParams = session_get_cookie_params();
+        static::$cookieLifetime = $sessionCookieParams['lifetime'];
+        static::$cookiePath = $sessionCookieParams['path'];
+        static::$domain = $sessionCookieParams['domain'];
+        static::$secure = $sessionCookieParams['secure'];
+        static::$httpOnly = $sessionCookieParams['httponly'];
     }
 
     /**
      * Set session handler class.
      *
-     * @param mixed|null $class_name
-     * @param mixed|null $config
+     * @param mixed $className
+     * @param mixed $config
      * @return string
      */
-    public static function handlerClass($class_name = null, $config = null)
+    public static function handlerClass(mixed $className = null, mixed $config = null): string
     {
-        if ($class_name) {
-            static::$_handlerClass = $class_name;
+        if ($className) {
+            static::$handlerClass = $className;
         }
         if ($config) {
-            static::$_handlerConfig = $config;
+            static::$handlerConfig = $config;
         }
-        return static::$_handlerClass;
+        return static::$handlerClass;
     }
 
     /**
@@ -373,7 +382,7 @@ class Session
      *
      * @return array
      */
-    public static function getCookieParams()
+    public static function getCookieParams(): array
     {
         return [
             'lifetime' => static::$cookieLifetime,
@@ -390,13 +399,25 @@ class Session
      *
      * @return void
      */
-    protected static function initHandler()
+    protected static function initHandler(): void
     {
-        if (static::$_handlerConfig === null) {
-            static::$_handler = new static::$_handlerClass();
+        if (static::$handlerConfig === null) {
+            static::$handler = new static::$handlerClass();
         } else {
-            static::$_handler = new static::$_handlerClass(static::$_handlerConfig);
+            static::$handler = new static::$handlerClass(static::$handlerConfig);
         }
+    }
+
+    /**
+     * Safely deserialize session data, preventing object instantiation.
+     *
+     * @param string $data
+     * @return array
+     */
+    protected function safeDeserialize(string $data): array
+    {
+        $result = unserialize($data, ['allowed_classes' => false]);
+        return is_array($result) ? $result : [];
     }
 
     /**
@@ -404,56 +425,38 @@ class Session
      *
      * @return void
      */
-    public function gc()
+    public function gc(): void
     {
-        static::$_handler->gc(static::$lifetime);
+        static::$handler->gc(static::$lifetime);
     }
 
     /**
-     * __wakeup.
-     * 
+     * __unserialize.
+     *
+     * @param array $data
      * @return void
      */
-    public function __wakeup()
+    public function __unserialize(array $data): void
     {
-        $this->_isSafe = false;
+        $this->isSafe = false;
     }
 
     /**
      * __destruct.
      *
      * @return void
+     * @throws Throwable
      */
     public function __destruct()
     {
-        if (!$this->_isSafe) {
+        if (!$this->isSafe) {
             return;
         }
         $this->save();
-        if (\random_int(1, static::$gcProbability[1]) <= static::$gcProbability[0]) {
+        if (random_int(1, static::$gcProbability[1]) <= static::$gcProbability[0]) {
             $this->gc();
         }
     }
-
-    /**
-     * Check session id.
-     *
-     * @param string $session_id
-     */
-    protected static function checkSessionId($session_id)
-    {
-        if (!\preg_match('/^[a-zA-Z0-9"]+$/', $session_id)) {
-            throw new SessionException("session_id $session_id is invalid");
-        }
-    }
-}
-
-/**
- * Class SessionException
- * @package Workerman\Protocols\Http
- */
-class SessionException extends \RuntimeException
-{
 
 }
 

@@ -11,6 +11,9 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols;
 
 use ThinkWebworker\Bridge\Runtime\Connection\ConnectionInterface;
@@ -23,30 +26,30 @@ interface ProtocolInterface
     /**
      * Check the integrity of the package.
      * Please return the length of package.
-     * If length is unknow please return 0 that mean wating more data.
-     * If the package has something wrong please return false the connection will be closed.
+     * If length is unknown please return 0 that means waiting for more data.
+     * If the package has something wrong please return -1 the connection will be closed.
      *
-     * @param string              $recv_buffer
+     * @param string $buffer
      * @param ConnectionInterface $connection
-     * @return int|false
+     * @return int
      */
-    public static function input($recv_buffer, ConnectionInterface $connection);
+    public static function input(string $buffer, ConnectionInterface $connection): int;
 
     /**
      * Decode package and emit onMessage($message) callback, $message is the result that decode returned.
      *
-     * @param string              $recv_buffer
+     * @param string $buffer
      * @param ConnectionInterface $connection
      * @return mixed
      */
-    public static function decode($recv_buffer, ConnectionInterface $connection);
+    public static function decode(string $buffer, ConnectionInterface $connection): mixed;
 
     /**
-     * Encode package brefore sending to client.
-     * 
-     * @param mixed               $data
+     * Encode package before sending to client.
+     *
+     * @param mixed $data
      * @param ConnectionInterface $connection
      * @return string
      */
-    public static function encode($data, ConnectionInterface $connection);
+    public static function encode(mixed $data, ConnectionInterface $connection): string;
 }

@@ -11,156 +11,224 @@
  * @link      http://www.workerman.net/
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
+
+declare(strict_types=1);
+
 namespace ThinkWebworker\Bridge\Runtime\Protocols\Http;
 
+use Exception;
+use RuntimeException;
+use Stringable;
 use ThinkWebworker\Bridge\Runtime\Connection\TcpConnection;
-use ThinkWebworker\Bridge\Runtime\Protocols\Http\Session;
 use ThinkWebworker\Bridge\Runtime\Protocols\Http;
-use ThinkWebworker\Bridge\Runtime\Worker;
+use function array_walk_recursive;
+use function bin2hex;
+use function clearstatcache;
+use function count;
+use function explode;
+use function file_put_contents;
+use function is_file;
+use function json_decode;
+use function ltrim;
+use function microtime;
+use function pack;
+use function parse_str;
+use function parse_url;
+use function preg_match;
+use function preg_replace;
+use function strlen;
+use function strpos;
+use function strstr;
+use function strtolower;
+use function substr;
+use function tempnam;
+use function trim;
+use function unlink;
+use function urlencode;
 
 /**
  * Class Request
- * @package Workerman\Protocols\Http
+ * @package ThinkWebworker\Bridge\Runtime\Protocols\Http
  */
-class Request
+class Request implements Stringable
 {
     /**
      * Connection.
      *
-     * @var TcpConnection
+     * @var ?TcpConnection
      */
-    public $connection = null;
+    public ?TcpConnection $connection = null;
 
     /**
-     * Session instance.
-     *
-     * @var Session
+     * @var int
      */
-    public $session = null;
+    public static int $maxFileUploads = 1024;
+
+    /**
+     * Maximum string length for cache
+     *
+     * @var int
+     */
+    public const MAX_CACHE_STRING_LENGTH = 4096;
+
+    /**
+     * Maximum cache size.
+     *
+     * @var int
+     */
+    public const MAX_CACHE_SIZE = 256;
 
     /**
      * Properties.
      *
      * @var array
      */
-    public $properties = array();
-
-    /**
-     * @var int
-     */
-    public static $maxFileUploads = 1024;
-
-    /**
-     * Http buffer.
-     *
-     * @var string
-     */
-    protected $_buffer = null;
+    public array $properties = [];
 
     /**
      * Request data.
      *
      * @var array
      */
-    protected $_data = null;
-
-    /**
-     * Enable cache.
-     *
-     * @var bool
-     */
-    protected static $_enableCache = true;
+    protected array $data = [];
 
     /**
      * Is safe.
      *
      * @var bool
      */
-    protected $_isSafe = true;
+    protected bool $isSafe = true;
 
+    /**
+     * Context.
+     *
+     * @var array
+     */
+    public array $context = [];
+
+    /**
+     * HTTP/1.1 chunked trailers (field names lowercased), set once by the protocol layer.
+     *
+     * @var ?array<string, string>
+     */
+    protected ?array $chunkTrailers = null;
 
     /**
      * Request constructor.
-     *
-     * @param string $buffer
      */
-    public function __construct($buffer)
+    public function __construct(protected string $buffer) {}
+
+    /**
+     * @internal Set by {@see Http::decode()} for chunked requests; first call wins.
+     *
+     * @param array<string, string> $trailers
+     * @return void
+     */
+    public function setChunkTrailers(array $trailers): void
     {
-        $this->_buffer = $buffer;
+        if ($this->chunkTrailers !== null) {
+            return;
+        }
+        $this->chunkTrailers = $trailers;
     }
 
     /**
-     * $_GET.
+     * Get query.
      *
      * @param string|null $name
-     * @param mixed|null $default
-     * @return mixed|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function get($name = null, $default = null)
+    public function get(?string $name = null, mixed $default = null): mixed
     {
-        if (!isset($this->_data['get'])) {
+        if (!isset($this->data['get'])) {
             $this->parseGet();
         }
         if (null === $name) {
-            return $this->_data['get'];
+            return $this->data['get'];
         }
-        return isset($this->_data['get'][$name]) ? $this->_data['get'][$name] : $default;
+        return $this->data['get'][$name] ?? $default;
     }
 
     /**
-     * $_POST.
+     * Get post.
      *
      * @param string|null $name
-     * @param mixed|null $default
-     * @return mixed|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function post($name = null, $default = null)
+    public function post(?string $name = null, mixed $default = null): mixed
     {
-        if (!isset($this->_data['post'])) {
+        if (!isset($this->data['post'])) {
             $this->parsePost();
         }
         if (null === $name) {
-            return $this->_data['post'];
+            return $this->data['post'];
         }
-        return isset($this->_data['post'][$name]) ? $this->_data['post'][$name] : $default;
+        return $this->data['post'][$name] ?? $default;
     }
 
     /**
      * Get header item by name.
      *
      * @param string|null $name
-     * @param mixed|null $default
-     * @return array|string|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function header($name = null, $default = null)
+    public function header(?string $name = null, mixed $default = null): mixed
     {
-        if (!isset($this->_data['headers'])) {
+        if (!isset($this->data['headers'])) {
             $this->parseHeaders();
         }
         if (null === $name) {
-            return $this->_data['headers'];
+            return $this->data['headers'];
         }
-        $name = \strtolower($name);
-        return isset($this->_data['headers'][$name]) ? $this->_data['headers'][$name] : $default;
+        $name = strtolower($name);
+        return $this->data['headers'][$name] ?? $default;
+    }
+
+    /**
+     * Get trailer item by name.
+     *
+     * @param string|null $name
+     * @param mixed $default
+     * @return mixed
+     */
+    public function trailer(?string $name = null, mixed $default = null): mixed
+    {
+        $all = $this->chunkTrailers ?? [];
+        if (null === $name) {
+            return $all;
+        }
+        return $all[strtolower($name)] ?? $default;
     }
 
     /**
      * Get cookie item by name.
      *
      * @param string|null $name
-     * @param mixed|null $default
-     * @return array|string|null
+     * @param mixed $default
+     * @return mixed
      */
-    public function cookie($name = null, $default = null)
+    public function cookie(?string $name = null, mixed $default = null): mixed
     {
-        if (!isset($this->_data['cookie'])) {
-            $this->_data['cookie'] = array();
-            \parse_str(\preg_replace('/; ?/', '&', $this->header('cookie', '')), $this->_data['cookie']);
+        if (!isset($this->data['cookie'])) {
+            $cookies = explode(';', $this->header('cookie', ''));
+            $mapped = [];
+
+            foreach ($cookies as $cookie) {
+                $cookie = explode('=', $cookie, 2);
+                if (count($cookie) !== 2) {
+                    continue;
+                }
+                $mapped[trim($cookie[0])] = $cookie[1];
+            }
+            $this->data['cookie'] = $mapped;
         }
         if ($name === null) {
-            return $this->_data['cookie'];
+            return $this->data['cookie'];
         }
-        return isset($this->_data['cookie'][$name]) ? $this->_data['cookie'][$name] : $default;
+        return $this->data['cookie'][$name] ?? $default;
     }
 
     /**
@@ -169,15 +237,23 @@ class Request
      * @param string|null $name
      * @return array|null
      */
-    public function file($name = null)
+    public function file(?string $name = null): mixed
     {
-        if (!isset($this->_data['files'])) {
+        clearstatcache();
+        if (!empty($this->data['files'])) {
+            array_walk_recursive($this->data['files'], function ($value, $key) {
+                if ($key === 'tmp_name' && !is_file($value)) {
+                    $this->data['files'] = [];
+                }
+            });
+        }
+        if (empty($this->data['files'])) {
             $this->parsePost();
         }
         if (null === $name) {
-            return $this->_data['files'];
+            return $this->data['files'];
         }
-        return isset($this->_data['files'][$name]) ? $this->_data['files'][$name] : null;
+        return $this->data['files'][$name] ?? null;
     }
 
     /**
@@ -185,12 +261,12 @@ class Request
      *
      * @return string
      */
-    public function method()
+    public function method(): string
     {
-        if (!isset($this->_data['method'])) {
+        if (!isset($this->data['method'])) {
             $this->parseHeadFirstLine();
         }
-        return $this->_data['method'];
+        return $this->data['method'];
     }
 
     /**
@@ -198,24 +274,24 @@ class Request
      *
      * @return string
      */
-    public function protocolVersion()
+    public function protocolVersion(): string
     {
-        if (!isset($this->_data['protocolVersion'])) {
+        if (!isset($this->data['protocolVersion'])) {
             $this->parseProtocolVersion();
         }
-        return $this->_data['protocolVersion'];
+        return $this->data['protocolVersion'];
     }
 
     /**
      * Get host.
      *
-     * @param bool $without_port
-     * @return string
+     * @param bool $withoutPort
+     * @return string|null
      */
-    public function host($without_port = false)
+    public function host(bool $withoutPort = false): ?string
     {
         $host = $this->header('host');
-        if ($host && $without_port) {
+        if ($host && $withoutPort) {
             return preg_replace('/:\d{1,5}$/', '', $host);
         }
         return $host;
@@ -224,91 +300,133 @@ class Request
     /**
      * Get uri.
      *
-     * @return mixed
+     * @return string
      */
-    public function uri()
+    public function uri(): string
     {
-        if (!isset($this->_data['uri'])) {
+        if (!isset($this->data['uri'])) {
             $this->parseHeadFirstLine();
         }
-        return $this->_data['uri'];
+        return $this->data['uri'];
     }
 
     /**
      * Get path.
      *
-     * @return mixed
+     * @return string
      */
-    public function path()
+    public function path(): string
     {
-        if (!isset($this->_data['path'])) {
-            $this->_data['path'] = (string)\parse_url($this->uri(), PHP_URL_PATH);
+        if (!isset($this->data['path'])) {
+            $this->parseUriComponents();
         }
-        return $this->_data['path'];
+        return $this->data['path'];
     }
 
     /**
      * Get query string.
      *
-     * @return mixed
+     * @return string
      */
-    public function queryString()
+    public function queryString(): string
     {
-        if (!isset($this->_data['query_string'])) {
-            $this->_data['query_string'] = (string)\parse_url($this->uri(), PHP_URL_QUERY);
+        if (!isset($this->data['query_string'])) {
+            $this->parseUriComponents();
         }
-        return $this->_data['query_string'];
+        return $this->data['query_string'];
+    }
+
+    /**
+     * Parse URI into path and query string components (single parse_url call).
+     *
+     * @return void
+     */
+    protected function parseUriComponents(): void
+    {
+        $uri = $this->uri();
+        $parsed = parse_url($uri);
+        $this->data['path'] = $parsed['path'] ?? '/';
+        $this->data['query_string'] = $parsed['query'] ?? '';
     }
 
     /**
      * Get session.
      *
-     * @return bool|\ThinkWebworker\Bridge\Runtime\Protocols\Http\Session
+     * @return Session
+     * @throws Exception
      */
-    public function session()
+    public function session(): Session
     {
-        if ($this->session === null) {
-            $session_id = $this->sessionId();
-            if ($session_id === false) {
-                return false;
-            }
-            $this->session = new Session($session_id);
-        }
-        return $this->session;
+        return $this->context['session'] ??= new Session($this->sessionId());
     }
 
     /**
      * Get/Set session id.
      *
-     * @param $session_id
+     * @param string|null $sessionId
      * @return string
+     * @throws Exception
      */
-    public function sessionId($session_id = null)
+    public function sessionId(?string $sessionId = null): string
     {
-        if ($session_id) {
-            unset($this->sid);
+        if ($sessionId) {
+            unset($this->context['sid'], $this->context['session']);
         }
-        if (!isset($this->sid)) {
-            $session_name = Session::$name;
-            $sid = $session_id ? '' : $this->cookie($session_name);
-            if ($sid === '' || $sid === null) {
-                if ($this->connection === null) {
-                    Worker::safeEcho('Request->session() fail, header already send');
-                    return false;
-                }
-                $sid = $session_id ? $session_id : static::createSessionId();
-                $cookie_params = Session::getCookieParams();
-                $this->connection->__header['Set-Cookie'] = array($session_name . '=' . $sid
-                    . (empty($cookie_params['domain']) ? '' : '; Domain=' . $cookie_params['domain'])
-                    . (empty($cookie_params['lifetime']) ? '' : '; Max-Age=' . $cookie_params['lifetime'])
-                    . (empty($cookie_params['path']) ? '' : '; Path=' . $cookie_params['path'])
-                    . (empty($cookie_params['samesite']) ? '' : '; SameSite=' . $cookie_params['samesite'])
-                    . (!$cookie_params['secure'] ? '' : '; Secure')
-                    . (!$cookie_params['httponly'] ? '' : '; HttpOnly'));
+        if (!isset($this->context['sid'])) {
+            $sessionName = Session::$name;
+            $sid = $sessionId ? '' : $this->cookie($sessionName);
+            // Strip surrounding double quotes (RFC 6265 allows DQUOTE-wrapped cookie values).
+            if (is_string($sid) && isset($sid[1]) && $sid[0] === '"' && $sid[-1] === '"') {
+                $sid = substr($sid, 1, -1);
             }
-            $this->sid = $sid;
+            $sid = $this->isValidSessionId($sid) ? $sid : '';
+            if ($sid === '') {
+                if (!$this->connection) {
+                    throw new RuntimeException('Request->session() fail, header already send');
+                }
+                $sid = $sessionId ?: static::createSessionId();
+                $cookieParams = Session::getCookieParams();
+                $this->setSidCookie($sessionName, $sid, $cookieParams);
+            }
+            $this->context['sid'] = $sid;
         }
-        return $this->sid;
+        return $this->context['sid'];
+    }
+
+    /**
+     * Check if session id is valid.
+     *
+     * @param mixed $sessionId
+     * @return bool
+     */
+    public function isValidSessionId(mixed $sessionId): bool
+    {
+        return is_string($sessionId) && preg_match('/^[a-zA-Z0-9,-]{16,256}$/', $sessionId);
+    }
+
+    /**
+     * Session regenerate id.
+     *
+     * @param bool $deleteOldSession
+     * @return string
+     * @throws Exception
+     */
+    public function sessionRegenerateId(bool $deleteOldSession = false): string
+    {
+        $session = $this->session();
+        $sessionData = $session->all();
+        if ($deleteOldSession) {
+            $session->flush();
+        }
+        $newSid = static::createSessionId();
+        $session = new Session($newSid);
+        $session->put($sessionData);
+        $cookieParams = Session::getCookieParams();
+        $sessionName = Session::$name;
+        $this->setSidCookie($sessionName, $newSid, $cookieParams);
+        $this->context['sid'] = $newSid;
+        $this->context['session'] = $session;
+        return $newSid;
     }
 
     /**
@@ -316,12 +434,9 @@ class Request
      *
      * @return string
      */
-    public function rawHead()
+    public function rawHead(): string
     {
-        if (!isset($this->_data['head'])) {
-            $this->_data['head'] = \strstr($this->_buffer, "\r\n\r\n", true);
-        }
-        return $this->_data['head'];
+        return $this->data['head'] ??= strstr($this->buffer, "\r\n\r\n", true);
     }
 
     /**
@@ -329,9 +444,9 @@ class Request
      *
      * @return string
      */
-    public function rawBody()
+    public function rawBody(): string
     {
-        return \substr($this->_buffer, \strpos($this->_buffer, "\r\n\r\n") + 4);
+        return substr($this->buffer, strpos($this->buffer, "\r\n\r\n") + 4);
     }
 
     /**
@@ -339,19 +454,9 @@ class Request
      *
      * @return string
      */
-    public function rawBuffer()
+    public function rawBuffer(): string
     {
-        return $this->_buffer;
-    }
-
-    /**
-     * Enable or disable cache.
-     *
-     * @param mixed $value
-     */
-    public static function enableCache($value)
-    {
-        static::$_enableCache = (bool)$value;
+        return $this->buffer;
     }
 
     /**
@@ -359,12 +464,12 @@ class Request
      *
      * @return void
      */
-    protected function parseHeadFirstLine()
+    protected function parseHeadFirstLine(): void
     {
-        $first_line = \strstr($this->_buffer, "\r\n", true);
-        $tmp = \explode(' ', $first_line, 3);
-        $this->_data['method'] = $tmp[0];
-        $this->_data['uri'] = isset($tmp[1]) ? $tmp[1] : '/';
+        $firstLine = strstr($this->buffer, "\r\n", true);
+        $tmp = explode(' ', $firstLine, 3);
+        $this->data['method'] = $tmp[0];
+        $this->data['uri'] = $tmp[1] ?? '/';
     }
 
     /**
@@ -372,11 +477,12 @@ class Request
      *
      * @return void
      */
-    protected function parseProtocolVersion()
+    protected function parseProtocolVersion(): void
     {
-        $first_line = \strstr($this->_buffer, "\r\n", true);
-        $protoco_version = substr(\strstr($first_line, 'HTTP/'), 5);
-        $this->_data['protocolVersion'] = $protoco_version ? $protoco_version : '1.0';
+        $firstLine = strstr($this->buffer, "\r\n", true);
+        $httpStr = strstr($firstLine, 'HTTP/');
+        $protocolVersion = $httpStr ? substr($httpStr, 5) : '1.0';
+        $this->data['protocolVersion'] = $protocolVersion;
     }
 
     /**
@@ -384,40 +490,41 @@ class Request
      *
      * @return void
      */
-    protected function parseHeaders()
+    protected function parseHeaders(): void
     {
         static $cache = [];
-        $this->_data['headers'] = array();
-        $raw_head = $this->rawHead();
-        $end_line_position = \strpos($raw_head, "\r\n");
-        if ($end_line_position === false) {
+        $this->data['headers'] = [];
+        $rawHead = $this->rawHead();
+        $endLinePosition = strpos($rawHead, "\r\n");
+        if ($endLinePosition === false) {
             return;
         }
-        $head_buffer = \substr($raw_head, $end_line_position + 2);
-        $cacheable = static::$_enableCache && !isset($head_buffer[2048]);
-        if ($cacheable && isset($cache[$head_buffer])) {
-            $this->_data['headers'] = $cache[$head_buffer];
+        $headBuffer = substr($rawHead, $endLinePosition + 2);
+        $cacheable = !isset($headBuffer[static::MAX_CACHE_STRING_LENGTH]);
+        if ($cacheable && isset($cache[$headBuffer])) {
+            $this->data['headers'] = $cache[$headBuffer];
             return;
         }
-        $head_data = \explode("\r\n", $head_buffer);
-        foreach ($head_data as $content) {
-            if (false !== \strpos($content, ':')) {
-                list($key, $value) = \explode(':', $content, 2);
-                $key = \strtolower($key);
-                $value = \ltrim($value);
-            } else {
-                $key = \strtolower($content);
-                $value = '';
+        $headData = explode("\r\n", $headBuffer);
+        foreach ($headData as $content) {
+            if ($content === '') {
+                continue;
             }
-            if (isset($this->_data['headers'][$key])) {
-                $this->_data['headers'][$key] = "{$this->_data['headers'][$key]},$value";
+            $parts = explode(':', $content, 2);
+            if (!isset($parts[1])) {
+                continue;
+            }
+            $key = strtolower($parts[0]);
+            $value = trim($parts[1], " \t");
+            if (isset($this->data['headers'][$key])) {
+                $this->data['headers'][$key] = "{$this->data['headers'][$key]},$value";
             } else {
-                $this->_data['headers'][$key] = $value;
+                $this->data['headers'][$key] = $value;
             }
         }
         if ($cacheable) {
-            $cache[$head_buffer] = $this->_data['headers'];
-            if (\count($cache) > 128) {
+            $cache[$headBuffer] = $this->data['headers'];
+            if (count($cache) > static::MAX_CACHE_SIZE) {
                 unset($cache[key($cache)]);
             }
         }
@@ -428,23 +535,23 @@ class Request
      *
      * @return void
      */
-    protected function parseGet()
+    protected function parseGet(): void
     {
         static $cache = [];
-        $query_string = $this->queryString();
-        $this->_data['get'] = array();
-        if ($query_string === '') {
+        $queryString = $this->queryString();
+        $this->data['get'] = [];
+        if ($queryString === '') {
             return;
         }
-        $cacheable = static::$_enableCache && !isset($query_string[1024]);
-        if ($cacheable && isset($cache[$query_string])) {
-            $this->_data['get'] = $cache[$query_string];
+        $cacheable = !isset($queryString[static::MAX_CACHE_STRING_LENGTH]);
+        if ($cacheable && isset($cache[$queryString])) {
+            $this->data['get'] = $cache[$queryString];
             return;
         }
-        \parse_str($query_string, $this->_data['get']);
+        parse_str($queryString, $this->data['get']);
         if ($cacheable) {
-            $cache[$query_string] = $this->_data['get'];
-            if (\count($cache) > 256) {
+            $cache[$queryString] = $this->data['get'];
+            if (count($cache) > static::MAX_CACHE_SIZE) {
                 unset($cache[key($cache)]);
             }
         }
@@ -455,33 +562,35 @@ class Request
      *
      * @return void
      */
-    protected function parsePost()
+    protected function parsePost(): void
     {
         static $cache = [];
-        $this->_data['post'] = $this->_data['files'] = array();
-        $content_type = $this->header('content-type', '');
-        if (\preg_match('/boundary="?(\S+)"?/', $content_type, $match)) {
-            $http_post_boundary = '--' . $match[1];
-            $this->parseUploadFiles($http_post_boundary);
+        $this->data['post'] = $this->data['files'] = [];
+        $contentType = $this->header('content-type', '');
+        if (preg_match('/boundary=(?|"([^"]+)"|([^\s";,]+))/i', $contentType, $match)) {
+            $httpPostBoundary = '--' . $match[1];
+            $this->parseUploadFiles($httpPostBoundary);
             return;
         }
-        $body_buffer = $this->rawBody();
-        if ($body_buffer === '') {
+        $bodyBuffer = $this->rawBody();
+        if ($bodyBuffer === '') {
             return;
         }
-        $cacheable = static::$_enableCache && !isset($body_buffer[1024]);
-        if ($cacheable && isset($cache[$body_buffer])) {
-            $this->_data['post'] = $cache[$body_buffer];
+        $isJson = str_contains($contentType, 'json');
+        $cacheable = !isset($bodyBuffer[static::MAX_CACHE_STRING_LENGTH]);
+        $cacheKey = $cacheable ? ($isJson ? 'json:' : 'form:') . $bodyBuffer : '';
+        if ($cacheable && isset($cache[$cacheKey])) {
+            $this->data['post'] = $cache[$cacheKey];
             return;
         }
-        if (\preg_match('/\bjson\b/i', $content_type)) {
-            $this->_data['post'] = (array) json_decode($body_buffer, true);
+        if ($isJson) {
+            $this->data['post'] = (array)json_decode($bodyBuffer, true);
         } else {
-            \parse_str($body_buffer, $this->_data['post']);
+            parse_str($bodyBuffer, $this->data['post']);
         }
         if ($cacheable) {
-            $cache[$body_buffer] = $this->_data['post'];
-            if (\count($cache) > 256) {
+            $cache[$cacheKey] = $this->data['post'];
+            if (count($cache) > static::MAX_CACHE_SIZE) {
                 unset($cache[key($cache)]);
             }
         }
@@ -490,124 +599,160 @@ class Request
     /**
      * Parse upload files.
      *
-     * @param string $http_post_boundary
+     * @param string $httpPostBoundary
      * @return void
      */
-    protected function parseUploadFiles($http_post_boundary)
+    protected function parseUploadFiles(string $httpPostBoundary): void
     {
-        $http_post_boundary = \trim($http_post_boundary, '"');
-        $buffer = $this->_buffer;
-        $post_encode_string = '';
-        $files_encode_string = '';
+        $buffer = $this->buffer;
+        $postEncodeString = '';
+        $filesEncodeString = '';
         $files = [];
-        $boday_position = strpos($buffer, "\r\n\r\n") + 4;
-        $offset = $boday_position + strlen($http_post_boundary) + 2;
-        $max_count = static::$maxFileUploads;
-        while ($max_count-- > 0 && $offset) {
-            $offset = $this->parseUploadFile($http_post_boundary, $offset, $post_encode_string, $files_encode_string, $files);
+        $bodyPosition = strpos($buffer, "\r\n\r\n") + 4;
+        $offset = $bodyPosition + strlen($httpPostBoundary) + 2;
+        $maxCount = static::$maxFileUploads;
+        while ($maxCount-- > 0 && $offset) {
+            $offset = $this->parseUploadFile($httpPostBoundary, $offset, $postEncodeString, $filesEncodeString, $files);
         }
-        if ($post_encode_string) {
-            parse_str($post_encode_string, $this->_data['post']);
+        if ($postEncodeString) {
+            parse_str($postEncodeString, $this->data['post']);
         }
 
-        if ($files_encode_string) {
-            parse_str($files_encode_string, $this->_data['files']);
-            \array_walk_recursive($this->_data['files'], function (&$value) use ($files) {
+        if ($filesEncodeString) {
+            parse_str($filesEncodeString, $this->data['files']);
+            array_walk_recursive($this->data['files'], function (&$value) use ($files) {
                 $value = $files[$value];
             });
         }
     }
 
     /**
-     * @param $boundary
-     * @param $section_start_offset
+     * Parse upload file.
+     *
+     * @param string $boundary
+     * @param int $sectionStartOffset
+     * @param string $postEncodeString
+     * @param string $filesEncodeStr
+     * @param array $files
      * @return int
      */
-    protected function parseUploadFile($boundary, $section_start_offset, &$post_encode_string, &$files_encode_str, &$files)
+    protected function parseUploadFile(string $boundary, int $sectionStartOffset, string &$postEncodeString, string &$filesEncodeStr, array &$files): int
     {
         $file = [];
         $boundary = "\r\n$boundary";
-        if (\strlen($this->_buffer) < $section_start_offset) {
+        if (strlen($this->buffer) < $sectionStartOffset) {
             return 0;
         }
-        $section_end_offset = \strpos($this->_buffer, $boundary, $section_start_offset);
-        if (!$section_end_offset) {
+        $sectionEndOffset = strpos($this->buffer, $boundary, $sectionStartOffset);
+        if (!$sectionEndOffset) {
             return 0;
         }
-        $content_lines_end_offset = \strpos($this->_buffer, "\r\n\r\n", $section_start_offset);
-        if (!$content_lines_end_offset || $content_lines_end_offset + 4 > $section_end_offset) {
+        $contentLinesEndOffset = strpos($this->buffer, "\r\n\r\n", $sectionStartOffset);
+        if (!$contentLinesEndOffset || $contentLinesEndOffset + 4 > $sectionEndOffset) {
             return 0;
         }
-        $content_lines_str = \substr($this->_buffer, $section_start_offset, $content_lines_end_offset - $section_start_offset);
-        $content_lines = \explode("\r\n", trim($content_lines_str . "\r\n"));
-        $boundary_value = \substr($this->_buffer, $content_lines_end_offset + 4, $section_end_offset - $content_lines_end_offset - 4);
-        $upload_key = false;
-        foreach ($content_lines as $content_line) {
-            if (!\strpos($content_line, ': ')) {
+        $contentLinesStr = substr($this->buffer, $sectionStartOffset, $contentLinesEndOffset - $sectionStartOffset);
+        $contentLines = explode("\r\n", trim($contentLinesStr . "\r\n"));
+        $boundaryValue = substr($this->buffer, $contentLinesEndOffset + 4, $sectionEndOffset - $contentLinesEndOffset - 4);
+        $uploadKey = false;
+        foreach ($contentLines as $contentLine) {
+            if (!strpos($contentLine, ': ')) {
                 return 0;
             }
-            list($key, $value) = \explode(': ', $content_line);
+            [$key, $value] = explode(': ', $contentLine);
             switch (strtolower($key)) {
+
                 case "content-disposition":
                     // Is file data.
-                    if (\preg_match('/name="(.*?)"; filename="(.*?)"/i', $value, $match)) {
+                    if (preg_match('/name="(.*?)"; filename="(.*?)"/i', $value, $match)) {
                         $error = 0;
-                        $tmp_file = '';
-                        $file_name = $match[2];
-                        $size = \strlen($boundary_value);
-                        $tmp_upload_dir = HTTP::uploadTmpDir();
-                        if (!$tmp_upload_dir) {
+                        $tmpFile = '';
+                        $fileName = $match[1];
+                        $size = strlen($boundaryValue);
+                        $tmpUploadDir = HTTP::uploadTmpDir();
+                        if (!$tmpUploadDir) {
                             $error = UPLOAD_ERR_NO_TMP_DIR;
-                        } else if ($boundary_value === '' && $file_name === '') {
+                        } else if ($boundaryValue === '' && $fileName === '') {
                             $error = UPLOAD_ERR_NO_FILE;
                         } else {
-                            $tmp_file = \tempnam($tmp_upload_dir, 'workerman.upload.');
-                            if ($tmp_file === false || false === \file_put_contents($tmp_file, $boundary_value)) {
+                            $tmpFile = tempnam($tmpUploadDir, 'workerman.upload.');
+                            if ($tmpFile === false || false === file_put_contents($tmpFile, $boundaryValue)) {
                                 $error = UPLOAD_ERR_CANT_WRITE;
                             }
                         }
-                        $upload_key = $match[1];
+                        $uploadKey = $fileName;
                         // Parse upload files.
-                        $file = [
-                            'name' => $file_name,
-                            'tmp_name' => $tmp_file,
-                            'size' => $size,
-                            'error' => $error,
-                            'type' => '',
-                        ];
+                        $file = [...$file, 'name' => $match[2], 'tmp_name' => $tmpFile, 'size' => $size, 'error' => $error, 'full_path' => $match[2]];
+                        $file['type'] ??= '';
                         break;
-                    } // Is post field.
-                    else {
-                        // Parse $_POST.
-                        if (\preg_match('/name="(.*?)"$/', $value, $match)) {
-                            $k = $match[1];
-                            $post_encode_string .= \urlencode($k) . "=" . \urlencode($boundary_value) . '&';
-                        }
-                        return $section_end_offset + \strlen($boundary) + 2;
                     }
-                    break;
+                    // Is post field.
+                    // Parse $POST.
+                    if (preg_match('/name="(.*?)"$/', $value, $match)) {
+                        $k = $match[1];
+                        $postEncodeString .= urlencode($k) . "=" . urlencode($boundaryValue) . '&';
+                    }
+                    return $sectionEndOffset + strlen($boundary) + 2;
+                
                 case "content-type":
-                    $file['type'] = \trim($value);
+                    $file['type'] = trim($value);
+                    break;
+
+                case "webkitrelativepath":
+                    $file['full_path'] = trim($value);
                     break;
             }
         }
-        if ($upload_key === false) {
+        if ($uploadKey === false) {
             return 0;
         }
-        $files_encode_str .= \urlencode($upload_key) . '=' . \count($files) . '&';
+        $filesEncodeStr .= urlencode($uploadKey) . '=' . count($files) . '&';
         $files[] = $file;
 
-        return $section_end_offset + \strlen($boundary) + 2;
+        return $sectionEndOffset + strlen($boundary) + 2;
     }
 
     /**
      * Create session id.
      *
      * @return string
+     * @throws RuntimeException
      */
-    protected static function createSessionId()
+    public static function createSessionId(): string
     {
-        return \bin2hex(\pack('d', \microtime(true)) . random_bytes(8));
+        $sid = session_create_id();
+        if ($sid === false) {
+            throw new RuntimeException('session_create_id() failed');
+        }
+        return $sid;
+    }
+
+    /**
+     * @param string $sessionName
+     * @param string $sid
+     * @param array $cookieParams
+     * @return void
+     */
+    protected function setSidCookie(string $sessionName, string $sid, array $cookieParams): void
+    {
+        if (!$this->connection) {
+            throw new RuntimeException('Request->setSidCookie() fail, header already send');
+        }
+        $this->connection->headers['Set-Cookie'] = [$sessionName . '=' . $sid
+            . (empty($cookieParams['domain']) ? '' : '; Domain=' . $cookieParams['domain'])
+            . (empty($cookieParams['lifetime']) ? '' : '; Max-Age=' . $cookieParams['lifetime'])
+            . (empty($cookieParams['path']) ? '' : '; Path=' . $cookieParams['path'])
+            . (empty($cookieParams['samesite']) ? '' : '; SameSite=' . $cookieParams['samesite'])
+            . (!$cookieParams['secure'] ? '' : '; Secure')
+            . (!$cookieParams['httponly'] ? '' : '; HttpOnly')];
+    }
+
+    /**
+     * __toString.
+     */
+    public function __toString(): string
+    {
+        return $this->buffer;
     }
 
     /**
@@ -617,7 +762,7 @@ class Request
      * @param mixed $value
      * @return void
      */
-    public function __set($name, $value)
+    public function __set(string $name, mixed $value): void
     {
         $this->properties[$name] = $value;
     }
@@ -626,11 +771,11 @@ class Request
      * Getter.
      *
      * @param string $name
-     * @return mixed|null
+     * @return mixed
      */
-    public function __get($name)
+    public function __get(string $name): mixed
     {
-        return isset($this->properties[$name]) ? $this->properties[$name] : null;
+        return $this->properties[$name] ?? null;
     }
 
     /**
@@ -639,7 +784,7 @@ class Request
      * @param string $name
      * @return bool
      */
-    public function __isset($name)
+    public function __isset(string $name): bool
     {
         return isset($this->properties[$name]);
     }
@@ -650,45 +795,53 @@ class Request
      * @param string $name
      * @return void
      */
-    public function __unset($name)
+    public function __unset(string $name): void
     {
         unset($this->properties[$name]);
     }
 
     /**
-     * __toString.
+     * __unserialize.
+     *
+     * @param array $data
+     * @return void
      */
-    public function __toString()
+    public function __unserialize(array $data): void
     {
-        return $this->_buffer;
+        $this->isSafe = false;
     }
 
     /**
-     * __wakeup.
+     * Destroy.
      *
      * @return void
      */
-    public function __wakeup()
+    public function destroy(): void
     {
-        $this->_isSafe = false;
+        if ($this->context) {
+            $this->context  = [];
+        }
+        if ($this->properties) {
+            $this->properties = [];
+        }
+        $this->connection = null;
     }
 
     /**
-     * __destruct.
+     * Destructor.
      *
      * @return void
      */
     public function __destruct()
     {
-        if (isset($this->_data['files']) && $this->_isSafe) {
-            \clearstatcache();
-            \array_walk_recursive($this->_data['files'], function($value, $key){
-                if ($key === 'tmp_name') {
-                    if (\is_file($value)) {
-                        \unlink($value);
-                    }
+        if (!empty($this->data['files']) && $this->isSafe) {
+            clearstatcache();
+            array_walk_recursive($this->data['files'], function ($value, $key) {
+                if ($key === 'tmp_name' && is_file($value)) {
+                    unlink($value);
                 }
             });
         }
     }
+
 }
