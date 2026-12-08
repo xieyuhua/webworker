@@ -91,6 +91,12 @@ class Webworker
     protected $profileIncBase = 0;
 
     /**
+     * 本 worker 已处理请求数(用于 request_limit 重启)
+     * @var int
+     */
+    protected $requestCount = 0;
+
+    /**
      * 架构函数
      * @access public
      * @param array $options 单个应用配置
@@ -248,10 +254,13 @@ class Webworker
             $profileStart = null;
         }
 
-        // 静态文件支持(命中也计入 request_limit)
-        if (!empty($this->options['static_support']) && $this->serveStatic($connection, $request)) {
-            $this->afterRequest($profileStart, $request, 304);
-            return;
+        // 静态文件支持(命中也计入 request_limit); 返回真实状态码, 未命中为 0
+        if (!empty($this->options['static_support'])) {
+            $staticCode = $this->serveStatic($connection, $request);
+            if ($staticCode > 0) {
+                $this->afterRequest($profileStart, $request, $staticCode);
+                return;
+            }
         }
 
         // 重新初始化容器与请求对象
@@ -302,9 +311,13 @@ class Webworker
             $connection->close($workerResponse);
         } catch (\Throwable $e) {
             $this->handleException($connection, $e);
+            // 异常已被处理并响应, 记录真实状态码
+            $this->afterRequest($profileStart, $request, 500);
+            return;
         }
 
-        $this->afterRequest($profileStart, $request, 500);
+        // 非 keep-alive 的成功响应(状态码取真实值)
+        $this->afterRequest($profileStart, $request, $response->getCode());
     }
 
     /**
@@ -320,9 +333,12 @@ class Webworker
         }
 
         // 请求一定数量后退出进程重开, 防止内存溢出
-        static $requestCount = 0;
+        // 注: 用实例计数(每个应用/worker 独立), 且延迟到当前请求响应完成后再退出,
+        //     避免截断正在发送的响应(原实现用函数 static 会导致多应用共用计数)。
         $limit = (int) $this->options['request_limit'];
-        if (DIRECTORY_SEPARATOR !== '\\' && $limit > 0 && ++$requestCount > $limit) {
+        if (DIRECTORY_SEPARATOR !== '\\' && $limit > 0 && ++$this->requestCount > $limit) {
+            $this->requestCount = 0;
+            // 本方法在响应 send/close 之后调用, 此时退出是安全的
             Worker::stopAll();
         }
     }
@@ -454,11 +470,14 @@ class Webworker
             try {
                 $handler = $this->app->make(Handle::class);
                 $handler->report($e);
-                $resp = $handler->render($this->app->request, $e);
+                // 异常可能发生在请求对象初始化之前, 此时用 null 保护
+                $requestObj = $this->app->exists('request') ? $this->app->request : null;
+                $resp = $handler->render($requestObj, $e);
                 $code = $resp->getCode();
                 $body = $resp->getContent();
             } catch (Throwable $inner) {
                 // 渲染失败则退回原始异常信息
+                $code = 500;
                 $body = $e->getMessage();
             }
         }
@@ -479,14 +498,14 @@ class Webworker
      * @access protected
      * @param TcpConnection $connection
      * @param Request $request
-     * @return bool 命中静态文件返回 true
+     * @return int 命中返回响应状态码(200/304), 未命中返回 0
      */
-    protected function serveStatic(TcpConnection $connection, Request $request): bool
+    protected function serveStatic(TcpConnection $connection, Request $request): int
     {
         // 静态资源根目录
         $publicDir = realpath($this->appDir . DIRECTORY_SEPARATOR . 'public');
         if ($publicDir === false) {
-            return false;
+            return 0;
         }
 
         // 请求路径(解码, 剔除空字节防截断)
@@ -496,14 +515,14 @@ class Webworker
         $inPublic = false !== $file && 0 === strncmp($file, $publicDir . DIRECTORY_SEPARATOR, strlen($publicDir) + 1);
 
         if (!$inPublic || !is_file($file)) {
-            return false;
+            return 0;
         }
 
         // 排除 PHP 脚本类扩展名, 防止源码泄漏
         $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
         $scriptExts = ['php', 'php2', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phar', 'inc'];
         if (in_array($ext, $scriptExts, true)) {
-            return false;
+            return 0;
         }
 
         // if-modified-since(HTTP 日期必须是 GMT, 用 gmdate 生成)
@@ -512,13 +531,13 @@ class Webworker
             $modifiedTime = gmdate('D, d M Y H:i:s', filemtime($file)) . ' GMT';
             if ($modifiedTime === $ifModifiedSince) {
                 $connection->send(new Response(304));
-                return true;
+                return 304;
             }
         }
 
         $response = (new Response(200, ['Server' => $this->worker->name]))->withFile($file);
         $connection->send($response);
-        return true;
+        return 200;
     }
 
     /**
