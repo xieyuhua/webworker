@@ -83,6 +83,14 @@ class Webworker
     protected $profileQueryTime = 0.0;
 
     /**
+     * 本请求请求体/响应体字节数 & 新加载文件数(剖析用)
+     * @var int
+     */
+    protected $profileReqBytes = 0;
+    protected $profileRespBytes = 0;
+    protected $profileIncBase = 0;
+
+    /**
      * 架构函数
      * @access public
      * @param array $options 单个应用配置
@@ -159,18 +167,10 @@ class Webworker
         $this->applyErrorReporting();
 
         // 剖析: 注册 SQL 统计回调(仅统计条数与总耗时, 不改变用户已有 listen)
+        // 注意: 走的是 think\DbManager 的 listen 机制, 对所有连接(含非默认连接)生效;
+        //       若目标项目自身也注册了 listen, 二者会同时被触发, 互不影响。
         if ($this->profileEnabled) {
-            try {
-                $this->app->db->listen(function ($sql, $runTime, $master = null) {
-                    if (is_string($sql) && str_starts_with($sql, 'CONNECT:')) {
-                        return;
-                    }
-                    $this->profileQueryCount++;
-                    $this->profileQueryTime += (float) $runTime;
-                });
-            } catch (Throwable $e) {
-                // 统计失败不影响服务
-            }
+            $this->registerProfileSqlListener();
         }
 
         // 数据库连接心跳
@@ -187,6 +187,31 @@ class Webworker
                 } catch (Throwable $e) {
                 }
             });
+        }
+    }
+
+    /**
+     * 注册 SQL 统计监听(幂等: 每个 worker 进程只注册一次)
+     * @access protected
+     * @return void
+     */
+    protected function registerProfileSqlListener(): void
+    {
+        static $registered = false;
+        if ($registered) {
+            return;
+        }
+        try {
+            $this->app->db->listen(function ($sql, $runTime, $master = null) {
+                if (is_string($sql) && str_starts_with($sql, 'CONNECT:')) {
+                    return;
+                }
+                $this->profileQueryCount++;
+                $this->profileQueryTime += (float) $runTime;
+            });
+            $registered = true;
+        } catch (Throwable $e) {
+            // 统计失败不影响服务
         }
     }
 
@@ -215,6 +240,9 @@ class Webworker
         if ($this->profileEnabled) {
             $this->profileQueryCount = 0;
             $this->profileQueryTime  = 0.0;
+            $this->profileReqBytes   = strlen((string) $request->rawBody());
+            $this->profileRespBytes  = 0;
+            $this->profileIncBase    = count(get_included_files());
             $profileStart = $this->profileStart();
         } else {
             $profileStart = null;
@@ -252,6 +280,11 @@ class Webworker
 
             // cookie
             $cookies = $this->app->cookie->getCookie();
+
+            // 剖析: 记录响应体大小
+            if ($this->profileEnabled) {
+                $this->profileRespBytes = strlen((string) $content);
+            }
 
             // 构造响应
             $workerResponse = (new Response($response->getCode(), $header))
@@ -336,7 +369,7 @@ class Webworker
         $dbUs = (int) round($this->profileQueryTime * 1000000);
 
         $line = \sprintf(
-            "%s\tpid=%d\tcode=%d\t%s %s\twall=%s\tcpu=%s\tuser=%s\tsys=%s\tsys_ratio=%.2f\tqueries=%d\tdb=%s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tdb_us=%d\tmem=%s\tpeak=%s\n",
+            "%s\tpid=%d\tcode=%d\t%s %s\twall=%s\tcpu=%s\tuser=%s\tsys=%s\tsys_ratio=%.2f\tqueries=%d\tdb=%s\tinc=%d\treq=%s\tresp=%s\twall_us=%d\tcpu_us=%d\tuser_us=%d\tsys_us=%d\tdb_us=%d\tmem=%s\tpeak=%s\n",
             \date('Y-m-d H:i:s'),
             \getmypid(),
             $code,
@@ -349,6 +382,9 @@ class Webworker
             $cpu > 0 ? $cpuSys / $cpu : 0,
             $this->profileQueryCount,
             $this->formatDuration($dbUs),
+            max(0, count(get_included_files()) - $this->profileIncBase),
+            $this->formatBytes($this->profileReqBytes),
+            $this->formatBytes($this->profileRespBytes),
             $wall,
             $cpu,
             $cpuUser,

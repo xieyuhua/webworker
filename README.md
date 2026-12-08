@@ -158,6 +158,8 @@ APP1_DIR=/www/a APP1_PORT=8001 APP2_DIR=/www/b APP2_PORT=8002 ./think-webworker 
 | `sys_ratio` | 系统态占比 |
 | `queries` | 本请求 SQL 条数 |
 | `db` / `db_us` | 本请求 SQL 总耗时 |
+| `inc` | 本请求新加载的 PHP 文件数（大 → autoload/include 重） |
+| `req` / `resp` | 请求体 / 响应体大小（大 → 序列化/传输开销） |
 | `mem` / `peak` | 当前/峰值内存（如 `6.18MB`） |
 
 示例：
