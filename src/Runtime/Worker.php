@@ -520,6 +520,25 @@ class Worker
     ];
 
     /**
+     * 当前 worker 最近 1 秒的 QPS(用于 status 展示)
+     *
+     * @var int
+     */
+    protected static int $currentQps = 0;
+
+    /**
+     * QPS 采样: 上一次采样时的累计请求数与时间
+     *
+     * @var int
+     */
+    protected static int $qpsLastRequest = 0;
+
+    /**
+     * @var float
+     */
+    protected static float $qpsLastTime = 0.0;
+
+    /**
      * PHP built-in protocols.
      *
      * @var array<string, string>
@@ -1271,7 +1290,6 @@ class Worker
      */
     protected static function formatProcessStatusData(): string
     {
-        static $totalRequestCache = [];
         if (!is_readable(static::$statisticsFile)) {
             return '';
         }
@@ -1279,8 +1297,6 @@ class Worker
         if (!$info) {
             return '';
         }
-        $statusStr = '';
-        $currentTotalRequest = [];
         $workerInfo = [];
         try {
             $workerInfo = unserialize($info[0], ['allowed_classes' => false]);
@@ -1292,10 +1308,14 @@ class Worker
         }
         ksort($workerInfo, SORT_NUMERIC);
         unset($info[0]);
+
+        // 第一遍: 解析所有 worker 上报行, 累加统计与 QPS
         $dataWaitingSort = [];
         $readProcessStatus = false;
+        $globalLines = [];      // GLOBAL STATUS 区域行
         $totalRequests = 0;
         $totalQps = 0;
+        $workerQps = [];
         $totalConnections = 0;
         $totalFails = 0;
         $totalMemory = 0;
@@ -1304,7 +1324,7 @@ class Worker
         $maxLen2 = max(static::getUiColumnLength('maxWorkerNameLength'), 2 * static::UI_SAFE_LENGTH);
         foreach ($info as $value) {
             if (!$readProcessStatus) {
-                $statusStr .= $value . "\n";
+                $globalLines[] = $value;
                 if (preg_match('/^pid.*?memory.*?listening/', $value)) {
                     $readProcessStatus = true;
                 }
@@ -1313,37 +1333,53 @@ class Worker
             if (preg_match('/^[0-9]+/', $value, $pidMath)) {
                 $pid = $pidMath[0];
                 $dataWaitingSort[$pid] = $value;
-                if (preg_match('/^\S+?\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?(\S+?)\s+?/', $value, $match)) {
+                // 上报行格式: pid<TAB>mem listen name connections send_fail timers total_request qps=N
+                if (preg_match('/^\d+\s+(\S+?)\s+(\S+?)\s+(\S+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/', $value, $match)) {
                     $totalMemory += (float)str_ireplace('M', '', $match[1]);
                     $maxLen1 = max($maxLen1, strlen($match[2]));
                     $maxLen2 = max($maxLen2, strlen($match[3]));
                     $totalConnections += (int)$match[4];
                     $totalFails += (int)$match[5];
                     $totalTimers += (int)$match[6];
-                    $currentTotalRequest[$pid] = $match[7];
                     $totalRequests += (int)$match[7];
+                    if (preg_match('/\bqps=(\d+)/', $value, $m)) {
+                        $workerQps[$pid] = (int)$m[1];
+                        $totalQps += (int)$m[1];
+                    }
                 }
             }
         }
-        foreach ($workerInfo as $pid => $info) {
+
+        // 在 GLOBAL STATUS 的 "workers/processes" 行后追加实时 QPS 汇总
+        $statusStr = '';
+        $qpsLineInjected = false;
+        foreach ($globalLines as $line) {
+            $statusStr .= $line . "\n";
+            if (!$qpsLineInjected && preg_match('/\d+\s+workers\s+\d+\s+processes/', $line)) {
+                $statusStr .= 'current qps: ' . $totalQps . "\n";
+                $qpsLineInjected = true;
+            }
+        }
+        // 兜底: 没有匹配到则直接追加
+        if (!$qpsLineInjected) {
+            $statusStr .= 'current qps: ' . $totalQps . "\n";
+        }
+
+        // 第二遍: 输出每个进程行(去掉 qps=N 原始标记, 按列对齐)
+        foreach ($workerInfo as $pid => $wInfo) {
             if (!isset($dataWaitingSort[$pid])) {
                 $statusStr .= "$pid\t" . str_pad('N/A', 7) . " "
-                    . str_pad($info['listen'], $maxLen1) . " "
-                    . str_pad((string)$info['name'], $maxLen2) . " "
+                    . str_pad($wInfo['listen'], $maxLen1) . " "
+                    . str_pad((string)$wInfo['name'], $maxLen2) . " "
                     . str_pad('N/A', 11) . " " . str_pad('N/A', 9) . " "
-                    . str_pad('N/A', 7) . " " . str_pad('N/A', 13) . " N/A    [busy] \n";
+                    . str_pad('N/A', 7) . " " . str_pad('N/A', 13) . " " . str_pad('N/A', 6) . " [busy] \n";
                 continue;
             }
-            //$qps = isset($totalRequestCache[$pid]) ? $currentTotalRequest[$pid]
-            if (!isset($totalRequestCache[$pid], $currentTotalRequest[$pid])) {
-                $qps = 0;
-            } else {
-                $qps = $currentTotalRequest[$pid] - $totalRequestCache[$pid];
-                $totalQps += $qps;
-            }
-            $statusStr .= $dataWaitingSort[$pid] . " " . str_pad((string)$qps, 6) . " [idle]\n";
+            $qps = $workerQps[$pid] ?? 0;
+            $line = rtrim(preg_replace('/\s*qps=\d+\s*$/', '', $dataWaitingSort[$pid]));
+            $statusStr .= $line . " " . str_pad((string)$qps, 6) . " [idle]\n";
         }
-        $totalRequestCache = $currentTotalRequest;
+
         $statusStr .= "---------------------------------------------------PROCESS STATUS--------------------------------------------------------\n";
         $statusStr .= "Summary\t" . str_pad($totalMemory . 'M', 7) . " "
             . str_pad('-', $maxLen1) . " "
@@ -1786,6 +1822,10 @@ class Worker
 
             // Init Timer.
             Timer::init(static::$globalEvent);
+
+            // QPS: 在每次上报统计时按需计算(见 writeStatisticsToStatusFile), 不依赖定时器
+            static::$qpsLastRequest = (int)ConnectionInterface::$statistics['total_request'];
+            static::$qpsLastTime = microtime(true);
 
             restore_error_handler();
 
@@ -2244,10 +2284,30 @@ class Worker
             . " " . str_pad($worker->getSocketName(), static::getUiColumnLength('maxSocketNameLength')) . " "
             . str_pad(($worker->name === $worker->getSocketName() ? 'none' : $worker->name), static::getUiColumnLength('maxWorkerNameLength'))
             . " ";
+        // 计算 QPS: 以固定 1 秒为窗口, 窗口到期才更新, 避免两次 status 间隔过短导致抖动。
+        // 每次上报仍读取实时值, 但值代表"最近一个完整窗口内的每秒请求数"。
+        $now   = microtime(true);
+        $total = (int)ConnectionInterface::$statistics['total_request'];
+        $elapsed = $now - static::$qpsLastTime;
+        if ($elapsed >= 1.0) {
+            // 窗口到期: 计算并滚动窗口
+            static::$currentQps = (int)round(($total - static::$qpsLastRequest) / $elapsed);
+            static::$qpsLastRequest = $total;
+            static::$qpsLastTime = $now;
+        } elseif ($elapsed < 0.05) {
+            // 首次上报(或时间异常): 初始化窗口, 不输出错误值
+            static::$qpsLastRequest = $total;
+            static::$qpsLastTime = $now;
+            static::$currentQps = 0;
+        }
+        // 0.05s <= elapsed < 1.0s: 沿用上次窗口的 QPS, 保证短时间内多次查询结果稳定
+
         $workerStatusStr .= str_pad((string)ConnectionInterface::$statistics['connection_count'], 11)
             . " " . str_pad((string)ConnectionInterface::$statistics['send_fail'], 9)
             . " " . str_pad((string)static::$globalEvent->getTimerCount(), 7)
-            . " " . str_pad((string)ConnectionInterface::$statistics['total_request'], 13) . "\n";
+            . " " . str_pad((string)ConnectionInterface::$statistics['total_request'], 13)
+            // 末尾追加当前 QPS(两次统计上报之间的每秒请求数), 用 qps= 前缀便于 master 解析
+            . " qps=" . static::$currentQps . "\n";
         file_put_contents(static::$statisticsFile, $workerStatusStr, FILE_APPEND);
     }
 
