@@ -213,6 +213,7 @@ GET /slow  n=3  cpu_us=1830  user_us=948   sys_us=881   wall_us=1829   queries=2
 - 适用场景与选型指南（CPU 高 / 网络 IO 高 / 何时该用）见 [`docs/SCENARIOS.md`](docs/SCENARIOS.md)。
 - 事件循环驱动与 **Swoole 支持/版本选型** 见 [`docs/EVENT_LOOP.md`](docs/EVENT_LOOP.md)。
 - **完整配置说明**（`webworker.env` / `webworker.php` / 环境变量 / 命令行、全部配置项）见 [`docs/CONFIG.md`](docs/CONFIG.md)。
+- **部署方式**（micro 单文件 / 静态 PHP+phar，含 opcache 与 swoole）见 [`docs/DEPLOY_PHP.md`](docs/DEPLOY_PHP.md)。
 - 可复现脚本在 [`bench/`](bench/)：`setup_fixture.sh`（生成零业务 TP8 测试项目）、
   `smoke_test.sh`（功能自测）、`loadgen.py`（压测客户端）、`bench_runtime.sh`、
   `bench_fpm.sh`、`run_all.sh`。

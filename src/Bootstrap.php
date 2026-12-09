@@ -505,7 +505,17 @@ class Bootstrap
 
         // Swoole: 需在主进程 fork 前开启协程调度, 否则阻塞式 IO 会卡住 reactor
         if ($driver === 'swoole' && class_exists('\\Swoole\\Runtime') && method_exists('\\Swoole\\Runtime', 'enableCoroutine')) {
-            \Swoole\Runtime::enableCoroutine(true, SWOOLE_HOOK_ALL);
+            try {
+                // Swoole 6.x 只接受 1 个参数; 5.x 可传 2 个。用反射判断避免版本差异导致致命错误。
+                $m = new \ReflectionMethod('\\Swoole\\Runtime', 'enableCoroutine');
+                if ($m->getNumberOfParameters() >= 2) {
+                    \Swoole\Runtime::enableCoroutine(true, \defined('SWOOLE_HOOK_ALL') ? SWOOLE_HOOK_ALL : 0);
+                } else {
+                    \Swoole\Runtime::enableCoroutine(true);
+                }
+            } catch (\Throwable $e) {
+                static::warn('Swoole 协程开启失败: ' . $e->getMessage());
+            }
         }
     }
 
