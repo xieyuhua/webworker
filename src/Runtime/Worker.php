@@ -520,6 +520,23 @@ class Worker
     ];
 
     /**
+     * master 侧全局 QPS 采样状态(基于 total_request 总量增量, 精度高于各 worker 取整之和)
+     *
+     * @var int
+     */
+    protected static int $globalQpsLastRequest = 0;
+
+    /**
+     * @var float
+     */
+    protected static float $globalQpsLastTime = 0.0;
+
+    /**
+     * @var float 最近一个窗口的真实全站 QPS(保留 1 位小数)
+     */
+    protected static float $globalCurrentQps = 0.0;
+
+    /**
      * 当前 worker 最近 1 秒的 QPS(用于 status 展示)
      *
      * @var int
@@ -1369,19 +1386,47 @@ class Worker
             }
         }
 
+        // 全局 QPS: 用 total_request 总量增量 / 时间间隔计算, 保留 1 位小数,
+        // 基线持久化到文件(因为 status 是一次性 CLI 进程, 内存变量无法跨调用保留)
+        $qpsStateFile = static::$statisticsFile . '.qps';
+        $nowMaster = microtime(true);
+        $globalQps = 0.0;
+        $prev = null;
+        if (is_file($qpsStateFile)) {
+            $raw = @file_get_contents($qpsStateFile);
+            if ($raw !== false && $raw !== '') {
+                $prev = json_decode($raw, true);
+            }
+        }
+        if (is_array($prev) && isset($prev['t'], $prev['r']) && $prev['t'] > 0) {
+            $elapsedMaster = $nowMaster - (float)$prev['t'];
+            if ($elapsedMaster >= 0.5) {
+                // 窗口足够长: 用总量增量计算真实全站 QPS
+                $globalQps = round(($totalRequests - (int)$prev['r']) / $elapsedMaster, 1);
+                @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => $globalQps]), LOCK_EX);
+            } else {
+                // 连续调用间隔过短: 沿用上次结果, 同时保留原基线
+                $globalQps = isset($prev['q']) ? (float)$prev['q'] : 0.0;
+            }
+        } else {
+            // 首次: 只建立基线
+            @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => 0]), LOCK_EX);
+            $globalQps = 0.0;
+        }
+
         // 在 GLOBAL STATUS 的 "workers/processes" 行后追加实时 QPS 汇总
         $statusStr = '';
         $qpsLineInjected = false;
         foreach ($globalLines as $line) {
             $statusStr .= $line . "\n";
             if (!$qpsLineInjected && preg_match('/\d+\s+workers\s+\d+\s+processes/', $line)) {
-                $statusStr .= 'current qps: ' . $totalQps . "\n";
+                $statusStr .= 'current qps: ' . $globalQps . "\n";
                 $qpsLineInjected = true;
             }
         }
         // 兜底: 没有匹配到则直接追加
         if (!$qpsLineInjected) {
-            $statusStr .= 'current qps: ' . $totalQps . "\n";
+            $statusStr .= 'current qps: ' . $globalQps . "\n";
         }
 
         // 第二遍: 按最终列宽拼装进程行, 保证与表头对齐
