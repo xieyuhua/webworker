@@ -71,6 +71,9 @@ class Config
             //   auto = 按可用扩展自动选择(优先高性能扩展, 无则 select)
             //   swoole = 使用 Swoole 事件循环(需内嵌 PHP 含 swoole 扩展, 且版本与 PHP 匹配, 如 PHP8.3 用 Swoole 5.x)
             'event_loop' => 'auto',
+            // 时区: 影响 start time / 运行时日志时间; 留空则读目标项目 config/app.php 的
+            // default_timezone, 再兜底为 Asia/Shanghai
+            'timezone' => '',
         ];
     }
 
@@ -139,6 +142,12 @@ WEBWORKER_EVENT_LOOP=auto
 
 # 是否启用 SO_REUSEPORT(每进程独立监听由内核分发; 部分高核数场景更快)
 WEBWORKER_REUSE_PORT=false
+
+# ---- 时区 ----
+# 影响 status 的 start time 与运行时日志时间。
+# 留空则自动读取目标项目 config/app.php 的 default_timezone, 再兜底 Asia/Shanghai
+# 例: WEBWORKER_TIMEZONE=Asia/Shanghai
+WEBWORKER_TIMEZONE=
 
 # ================= 应用(一个二进制可托管多个目录 / 项目) =================
 # 单应用可写 APP_DIR / APP_PORT / APP_NAME;
@@ -241,6 +250,7 @@ ENV;
             'WEBWORKER_PROFILE_EVERY' => ['profile_every', 'int'],
             'WEBWORKER_REUSE_PORT' => ['reuse_port', 'bool'],
             'WEBWORKER_EVENT_LOOP' => ['event_loop', 'string'],
+            'WEBWORKER_TIMEZONE' => ['timezone', 'string'],
         ];
         foreach ($globalMap as $envKey => [$key, $type]) {
             if (isset($map[$envKey]) && $map[$envKey] !== '') {
@@ -345,7 +355,7 @@ ENV;
     protected static function fromPhpConfig(array $data): array
     {
         $globals = [];
-        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base', 'show_deprecations', 'profile', 'profile_every', 'reuse_port', 'event_loop'];
+        $globalFields = ['master_name', 'host', 'port', 'count', 'static_support', 'max_package_size', 'request_limit', 'db_heart_interval', 'stdout_file', 'pid_file', 'log_file', 'runtime_base', 'show_deprecations', 'profile', 'profile_every', 'reuse_port', 'event_loop', 'timezone'];
         foreach ($globalFields as $f) {
             if (array_key_exists($f, $data)) {
                 $globals[$f] = $data[$f];

@@ -355,6 +355,10 @@ class Bootstrap
      */
     protected static function configureRuntime(array $globals, array $apps): void
     {
+        // 时区: start time / 日志时间需要与业务一致。
+        // 优先级: 配置项 timezone > 环境变量 TZ/APP_TIMEZONE > 目标项目 config/app.php 的 default_timezone > Asia/Shanghai
+        static::configureTimezone($globals, $apps);
+
         // 运行时基准目录: 默认在第一个应用的 runtime/webworker
         $baseDir = $globals['runtime_base'] ?? '';
         if ($baseDir === '') {
@@ -403,6 +407,44 @@ class Bootstrap
 
         // 事件循环驱动选择
         static::configureEventLoop((string) ($globals['event_loop'] ?? 'auto'));
+    }
+
+    /**
+     * 设置运行时默认时区(master 进程写 start time / 日志时使用)
+     * @access protected
+     * @param array $globals
+     * @param array $apps
+     * @return void
+     */
+    protected static function configureTimezone(array $globals, array $apps): void
+    {
+        $tz = (string) ($globals['timezone'] ?? '');
+        if ($tz === '') {
+            $tz = (string) (getenv('APP_TIMEZONE') ?: getenv('TZ') ?: '');
+        }
+        if ($tz === '') {
+            // 读取目标项目 config/app.php 的 default_timezone
+            $firstApp = $apps[0]['dir'] ?? '';
+            if ($firstApp !== '') {
+                $appConfig = $firstApp . 'config' . DIRECTORY_SEPARATOR . 'app.php';
+                if (is_file($appConfig)) {
+                    try {
+                        $cfg = include $appConfig;
+                        if (is_array($cfg) && !empty($cfg['default_timezone'])) {
+                            $tz = (string) $cfg['default_timezone'];
+                        }
+                    } catch (\Throwable $e) {
+                        // 忽略, 用兜底
+                    }
+                }
+            }
+        }
+        if ($tz === '') {
+            $tz = 'Asia/Shanghai';
+        }
+        if (in_array($tz, \DateTimeZone::listIdentifiers(), true)) {
+            @date_default_timezone_set($tz);
+        }
     }
 
     /**
