@@ -32,7 +32,8 @@ $sfxFile  = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx';
 $pharFile = $distDir . DIRECTORY_SEPARATOR . 'app.phar';
 $binFile  = $distDir . DIRECTORY_SEPARATOR . 'think-webworker';
 
-// micro.sfx 下载地址(PHP 8.2.18, Linux x86_64, 自带 pcntl/posix/sockets/PDO/redis 等)
+// micro.sfx 下载地址(PHP 8.3.32, Linux x86_64, 自带 pcntl/posix/sockets/PDO/redis 等)
+// 需要 opcache / swoole 等额外扩展时, 用 bin/build-opcache.sh 或 bin/build-swoole.sh 自编
 const SFX_URL = 'https://dl.static-php.dev/static-php-cli/common/php-8.3.32-micro-linux-x86_64.tar.gz';
 
 function ensureDir(string $dir): void
