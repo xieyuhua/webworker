@@ -1318,6 +1318,8 @@ class Worker
         if (!is_readable(static::$statisticsFile)) {
             return '';
         }
+        // 本次统计的时间基准(用于全局与每进程 QPS 的差值计算)
+        $nowMaster = microtime(true);
         $info = file(static::$statisticsFile, FILE_IGNORE_NEW_LINES);
         if (!$info) {
             return '';
@@ -1347,6 +1349,20 @@ class Worker
         $totalTimers = 0;
         $maxLen1 = max(static::getUiColumnLength('maxSocketNameLength'), 2 * static::UI_SAFE_LENGTH);
         $maxLen2 = max(static::getUiColumnLength('maxWorkerNameLength'), 2 * static::UI_SAFE_LENGTH);
+        // PROCESS 每行 qps: 两次 status 之间的请求差值 / 时间间隔
+        // 每 pid 的 (total_request, 采样时间) 持久化到文件, 因 status 为一次性 CLI 进程
+        $perPidStateFile = static::$statisticsFile . '.pidqps';
+        $perPidPrev = [];
+        if (is_file($perPidStateFile)) {
+            $rawPrev = @file_get_contents($perPidStateFile);
+            if ($rawPrev !== false && $rawPrev !== '') {
+                $decoded = json_decode($rawPrev, true);
+                if (is_array($decoded) && isset($decoded['pids']) && is_array($decoded['pids'])) {
+                    $perPidPrev = $decoded['pids'];
+                }
+            }
+        }
+        $perPidNow = [];
         foreach ($info as $value) {
             if (!$readProcessStatus) {
                 $globalLines[] = $value;
@@ -1359,8 +1375,26 @@ class Worker
                 $pid = $pidMath[0];
                 // 上报行格式: pid<TAB>mem listen name connections send_fail timers total_request qps=N
                 if (preg_match('/^\d+\s+(\S+?)\s+(\S+?)\s+(\S+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+qps=(\d+)(?:\s+busy=(\d+))?/', $value, $match)) {
-                    $wQps = (int)$match[8];
                     $busy = isset($match[9]) ? (int)$match[9] : 0;
+                    $totalNow = (int)$match[7];
+
+                    // PROCESS 每行 qps = 两次 status 之间该进程的请求差值 / 时间间隔
+                    $rowQps = 0.0;
+                    if (isset($perPidPrev[$pid]['t'], $perPidPrev[$pid]['r'])) {
+                        $prevT = (float)$perPidPrev[$pid]['t'];
+                        $prevR = (int)$perPidPrev[$pid]['r'];
+                        $elapsedPid = $nowMaster - $prevT;
+                        $deltaPid = $totalNow - $prevR;
+                        if ($elapsedPid > 0 && $deltaPid >= 0) {
+                            $rowQps = round($deltaPid / $elapsedPid, 1);
+                            if (!is_finite($rowQps) || $rowQps < 0) {
+                                $rowQps = 0.0;
+                            }
+                        }
+                        // 计数回退(reload/重启)或时间异常 -> 本次显示 0, 重新建立基线
+                    }
+                    $perPidNow[$pid] = ['t' => $nowMaster, 'r' => $totalNow];
+
                     // 仅收集字段, 第二遍按最终列宽拼装
                     $dataWaitingSort[$pid] = [
                         'mem'    => $match[1],
@@ -1370,7 +1404,7 @@ class Worker
                         'fail'   => $match[5],
                         'timers' => $match[6],
                         'total'  => $match[7],
-                        'qps'    => $wQps,
+                        'qps'    => $rowQps,
                         'busy'   => $busy,
                     ];
                     $totalMemory += (float)str_ireplace('M', '', $match[1]);
@@ -1379,17 +1413,22 @@ class Worker
                     $totalConnections += (int)$match[4];
                     $totalFails += (int)$match[5];
                     $totalTimers += (int)$match[6];
-                    $totalRequests += (int)$match[7];
-                    $workerQps[$pid] = $wQps;
-                    $totalQps += $wQps;
+                    $totalRequests += $totalNow;
+                    $workerQps[$pid] = $rowQps;
+                    $totalQps += $rowQps;
                 }
             }
         }
+        // 保存本次每 pid 基线(供下次 status 计算差值)
+        if ($perPidNow) {
+            @file_put_contents($perPidStateFile, json_encode(['t' => $nowMaster, 'pids' => $perPidNow]), LOCK_EX);
+        }
+        // Summary qps = 各进程本次差值之和, 保证与 PROCESS STATUS 一致
+        $totalQps = round($totalQps, 1);
 
         // 全局 QPS: 用 total_request 总量增量 / 时间间隔计算, 保留 1 位小数,
         // 基线持久化到文件(因为 status 是一次性 CLI 进程, 内存变量无法跨调用保留)
         $qpsStateFile = static::$statisticsFile . '.qps';
-        $nowMaster = microtime(true);
         $globalQps = 0.0;
         $prev = null;
         if (is_file($qpsStateFile)) {
@@ -1398,19 +1437,35 @@ class Worker
                 $prev = json_decode($raw, true);
             }
         }
-        if (is_array($prev) && isset($prev['t'], $prev['r']) && $prev['t'] > 0) {
+        if (is_array($prev) && isset($prev['t'], $prev['r']) && is_numeric($prev['t']) && (float)$prev['t'] > 0) {
             $elapsedMaster = $nowMaster - (float)$prev['t'];
-            if ($elapsedMaster >= 0.5) {
-                // 窗口足够长: 用总量增量计算真实全站 QPS
-                $globalQps = round(($totalRequests - (int)$prev['r']) / $elapsedMaster, 1);
-                @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => $globalQps]), LOCK_EX);
+            $delta = $totalRequests - (int)$prev['r'];
+            // 保护: 间隔过短(<=0)、或检测到计数回退(reload/重启导致 total_request 归零)时重建基线
+            if ($elapsedMaster < 0.5 || $delta < 0) {
+                if ($delta < 0 || $elapsedMaster <= 0) {
+                    // reload/重启或时间异常: 重建基线并清零
+                    $globalQps = 0.0;
+                    @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => 0]), LOCK_EX);
+                } else {
+                    // 连续调用间隔过短: 沿用上次结果
+                    $globalQps = isset($prev['q']) && is_numeric($prev['q']) ? (float)$prev['q'] : 0.0;
+                }
             } else {
-                // 连续调用间隔过短: 沿用上次结果, 同时保留原基线
-                $globalQps = isset($prev['q']) ? (float)$prev['q'] : 0.0;
+                // 窗口足够长: 用总量增量计算真实全站 QPS
+                $globalQps = round($delta / $elapsedMaster, 1);
+                // 防御: 异常值(非有限数)归零
+                if (!is_finite($globalQps) || $globalQps < 0) {
+                    $globalQps = 0.0;
+                }
+                @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => $globalQps]), LOCK_EX);
             }
         } else {
             // 首次: 只建立基线
             @file_put_contents($qpsStateFile, json_encode(['t' => $nowMaster, 'r' => $totalRequests, 'q' => 0]), LOCK_EX);
+            $globalQps = 0.0;
+        }
+        // 最终兜底: 确保不是 NAN/INF
+        if (!is_finite($globalQps)) {
             $globalQps = 0.0;
         }
 
