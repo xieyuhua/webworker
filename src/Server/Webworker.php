@@ -254,70 +254,77 @@ class Webworker
             $profileStart = null;
         }
 
-        // 静态文件支持(命中也计入 request_limit); 返回真实状态码, 未命中为 0
-        if (!empty($this->options['static_support'])) {
-            $staticCode = $this->serveStatic($connection, $request);
-            if ($staticCode > 0) {
-                $this->afterRequest($profileStart, $request, $staticCode);
-                return;
-            }
-        }
-
-        // 重新初始化容器与请求对象
-        $this->app->reinitialize($connection, $request);
-
+        // 标记 worker 为忙碌(供 status 显示 busy/idle)
+        Worker::$busy = true;
         try {
-            // 清理多余输出缓冲
-            while (ob_get_level() > 1) {
-                ob_end_clean();
-            }
-            ob_start();
-
-            $response = $this->app->http->run($this->app->request);
-            $content  = ob_get_clean();
-
-            ob_start();
-            $response->send();
-            $this->app->http->end($response);
-            $content .= ob_get_clean() ?: '';
-
-            // 响应头
-            $header = ['Server' => $this->worker->name];
-            foreach ($response->getHeader() as $name => $val) {
-                $header[$name] = !is_null($val) ? $val : '';
+            // 静态文件支持(命中也计入 request_limit); 返回真实状态码, 未命中为 0
+            if (!empty($this->options['static_support'])) {
+                $staticCode = $this->serveStatic($connection, $request);
+                if ($staticCode > 0) {
+                    $this->afterRequest($profileStart, $request, $staticCode);
+                    return;
+                }
             }
 
-            // cookie
-            $cookies = $this->app->cookie->getCookie();
+            // 重新初始化容器与请求对象
+            $this->app->reinitialize($connection, $request);
 
-            // 剖析: 记录响应体大小
-            if ($this->profileEnabled) {
-                $this->profileRespBytes = strlen((string) $content);
-            }
+            try {
+                // 清理多余输出缓冲
+                while (ob_get_level() > 1) {
+                    ob_end_clean();
+                }
+                ob_start();
 
-            // 构造响应
-            $workerResponse = (new Response($response->getCode(), $header))
-                ->withBody($content)
-                ->withCookies($cookies);
+                $response = $this->app->http->run($this->app->request);
+                $content  = ob_get_clean();
 
-            // keep-alive 判断
-            $keepAlive = $request->header('connection');
-            if (($keepAlive === null && $request->protocolVersion() === '1.1') || strtolower((string) $keepAlive) === 'keep-alive') {
-                $connection->send($workerResponse);
-                $this->afterRequest($profileStart, $request, $response->getCode());
+                ob_start();
+                $response->send();
+                $this->app->http->end($response);
+                $content .= ob_get_clean() ?: '';
+
+                // 响应头
+                $header = ['Server' => $this->worker->name];
+                foreach ($response->getHeader() as $name => $val) {
+                    $header[$name] = !is_null($val) ? $val : '';
+                }
+
+                // cookie
+                $cookies = $this->app->cookie->getCookie();
+
+                // 剖析: 记录响应体大小
+                if ($this->profileEnabled) {
+                    $this->profileRespBytes = strlen((string) $content);
+                }
+
+                // 构造响应
+                $workerResponse = (new Response($response->getCode(), $header))
+                    ->withBody($content)
+                    ->withCookies($cookies);
+
+                // keep-alive 判断
+                $keepAlive = $request->header('connection');
+                if (($keepAlive === null && $request->protocolVersion() === '1.1') || strtolower((string) $keepAlive) === 'keep-alive') {
+                    $connection->send($workerResponse);
+                    $this->afterRequest($profileStart, $request, $response->getCode());
+                    return;
+                }
+                // 响应并关闭连接
+                $connection->close($workerResponse);
+            } catch (\Throwable $e) {
+                $this->handleException($connection, $e);
+                // 异常已被处理并响应, 记录真实状态码
+                $this->afterRequest($profileStart, $request, 500);
                 return;
             }
-            // 响应并关闭连接
-            $connection->close($workerResponse);
-        } catch (\Throwable $e) {
-            $this->handleException($connection, $e);
-            // 异常已被处理并响应, 记录真实状态码
-            $this->afterRequest($profileStart, $request, 500);
-            return;
-        }
 
-        // 非 keep-alive 的成功响应(状态码取真实值)
-        $this->afterRequest($profileStart, $request, $response->getCode());
+            // 非 keep-alive 的成功响应(状态码取真实值)
+            $this->afterRequest($profileStart, $request, $response->getCode());
+        } finally {
+            // 请求处理完毕, 清除忙碌标记
+            Worker::$busy = false;
+        }
     }
 
     /**

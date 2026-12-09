@@ -527,6 +527,14 @@ class Worker
     protected static int $currentQps = 0;
 
     /**
+     * 当前 worker 是否正在处理请求(供 status 显示 busy/idle)
+     * 由运行时在 onMessage 前后置位/清除
+     *
+     * @var bool
+     */
+    public static bool $busy = false;
+
+    /**
      * QPS 采样: 上一次采样时的累计请求数与时间
      *
      * @var int
@@ -1332,9 +1340,22 @@ class Worker
             }
             if (preg_match('/^[0-9]+/', $value, $pidMath)) {
                 $pid = $pidMath[0];
-                $dataWaitingSort[$pid] = $value;
                 // 上报行格式: pid<TAB>mem listen name connections send_fail timers total_request qps=N
-                if (preg_match('/^\d+\s+(\S+?)\s+(\S+?)\s+(\S+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/', $value, $match)) {
+                if (preg_match('/^\d+\s+(\S+?)\s+(\S+?)\s+(\S+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+qps=(\d+)(?:\s+busy=(\d+))?/', $value, $match)) {
+                    $wQps = (int)$match[8];
+                    $busy = isset($match[9]) ? (int)$match[9] : 0;
+                    // 仅收集字段, 第二遍按最终列宽拼装
+                    $dataWaitingSort[$pid] = [
+                        'mem'    => $match[1],
+                        'listen' => $match[2],
+                        'name'   => $match[3],
+                        'conn'   => $match[4],
+                        'fail'   => $match[5],
+                        'timers' => $match[6],
+                        'total'  => $match[7],
+                        'qps'    => $wQps,
+                        'busy'   => $busy,
+                    ];
                     $totalMemory += (float)str_ireplace('M', '', $match[1]);
                     $maxLen1 = max($maxLen1, strlen($match[2]));
                     $maxLen2 = max($maxLen2, strlen($match[3]));
@@ -1342,10 +1363,8 @@ class Worker
                     $totalFails += (int)$match[5];
                     $totalTimers += (int)$match[6];
                     $totalRequests += (int)$match[7];
-                    if (preg_match('/\bqps=(\d+)/', $value, $m)) {
-                        $workerQps[$pid] = (int)$m[1];
-                        $totalQps += (int)$m[1];
-                    }
+                    $workerQps[$pid] = $wQps;
+                    $totalQps += $wQps;
                 }
             }
         }
@@ -1365,9 +1384,9 @@ class Worker
             $statusStr .= 'current qps: ' . $totalQps . "\n";
         }
 
-        // 第二遍: 输出每个进程行(去掉 qps=N 原始标记, 按列对齐)
+        // 第二遍: 按最终列宽拼装进程行, 保证与表头对齐
         foreach ($workerInfo as $pid => $wInfo) {
-            if (!isset($dataWaitingSort[$pid])) {
+            if (!isset($dataWaitingSort[$pid]) || !is_array($dataWaitingSort[$pid])) {
                 $statusStr .= "$pid\t" . str_pad('N/A', 7) . " "
                     . str_pad($wInfo['listen'], $maxLen1) . " "
                     . str_pad((string)$wInfo['name'], $maxLen2) . " "
@@ -1375,9 +1394,21 @@ class Worker
                     . str_pad('N/A', 7) . " " . str_pad('N/A', 13) . " " . str_pad('N/A', 6) . " [busy] \n";
                 continue;
             }
-            $qps = $workerQps[$pid] ?? 0;
-            $line = rtrim(preg_replace('/\s*qps=\d+\s*$/', '', $dataWaitingSort[$pid]));
-            $statusStr .= $line . " " . str_pad((string)$qps, 6) . " [idle]\n";
+            $row = $dataWaitingSort[$pid];
+            // 状态: 正在处理请求(busy) > 有活跃连接(active) > 空闲(idle)
+            if (!empty($row['busy'])) {
+                $state = 'busy';
+            } elseif ((int)$row['conn'] > 0) {
+                $state = 'active';
+            } else {
+                $state = 'idle';
+            }
+            $statusStr .= $pid . "\t" . str_pad((string)$row['mem'], 7) . " "
+                . str_pad((string)$row['listen'], $maxLen1) . " "
+                . str_pad((string)$row['name'], $maxLen2) . " "
+                . str_pad((string)$row['conn'], 11) . " " . str_pad((string)$row['fail'], 9) . " "
+                . str_pad((string)$row['timers'], 7) . " " . str_pad((string)$row['total'], 13) . " "
+                . str_pad((string)$row['qps'], 6) . " [" . $state . "]\n";
         }
 
         $statusStr .= "---------------------------------------------------PROCESS STATUS--------------------------------------------------------\n";
@@ -2269,7 +2300,7 @@ class Worker
             file_put_contents(static::$statisticsFile,
                 "pid\tmemory  " . str_pad('listening', static::getUiColumnLength('maxSocketNameLength')) . " " . str_pad('name',
                     static::getUiColumnLength('maxWorkerNameLength')) . " connections " . str_pad('send_fail', 9) . " "
-                . str_pad('timers', 8) . str_pad('total_request', 13) . " qps    status\n", FILE_APPEND);
+                . str_pad('timers', 8) . str_pad('total_request', 13) . " " . str_pad('qps', 6) . "status\n", FILE_APPEND);
 
             foreach (static::getAllWorkerPids() as $workerPid) {
                 posix_kill($workerPid, SIGIOT);
@@ -2306,8 +2337,8 @@ class Worker
             . " " . str_pad((string)ConnectionInterface::$statistics['send_fail'], 9)
             . " " . str_pad((string)static::$globalEvent->getTimerCount(), 7)
             . " " . str_pad((string)ConnectionInterface::$statistics['total_request'], 13)
-            // 末尾追加当前 QPS(两次统计上报之间的每秒请求数), 用 qps= 前缀便于 master 解析
-            . " qps=" . static::$currentQps . "\n";
+            // 末尾追加当前 QPS 与忙闲状态(供 master 解析): qps=N busy=0/1
+            . " qps=" . static::$currentQps . " busy=" . (static::$busy ? 1 : 0) . "\n";
         file_put_contents(static::$statisticsFile, $workerStatusStr, FILE_APPEND);
     }
 
