@@ -40,6 +40,18 @@ class Bootstrap
         // 注册内置类加载器
         static::registerAutoloader();
 
+        // 帮助 / 版本
+        foreach (array_slice($argv, 1) as $arg) {
+            if (in_array($arg, ['-h', '--help', 'help'], true)) {
+                static::printUsage();
+                exit(0);
+            }
+            if (in_array($arg, ['-v', '--version', 'version'], true)) {
+                echo 'think-webworker (Workerman ' . \ThinkWebworker\Bridge\Runtime\Worker::VERSION . ')' . PHP_EOL;
+                exit(0);
+            }
+        }
+
         // 解析命令行
         $parsed = static::parseArgv($argv);
         $cliOptions = $parsed['options'];
@@ -102,6 +114,53 @@ class Bootstrap
         $GLOBALS['argv'] = $workermanArgv;
         $GLOBALS['argc'] = count($workermanArgv);
         Worker::runAll();
+    }
+
+    /**
+     * 打印用法
+     * @return void
+     */
+    protected static function printUsage(): void
+    {
+        $version = \ThinkWebworker\Bridge\Runtime\Worker::VERSION;
+        echo <<<USAGE
+think-webworker (Workerman {$version})
+
+用法:
+  think-webworker <command> [options]
+
+命令:
+  start         启动服务(默认命令)
+  stop          停止服务
+  restart       重启服务
+  reload        平滑重载代码
+  status        查看运行状态(含 current qps)
+  connections   查看连接
+
+常用选项:
+  --app-dir=PATH[:PORT]   项目目录(可重复, 支持多目录)
+  --config=FILE           指定配置文件(webworker.env / webworker.php)
+  --host/--port           监听地址/端口
+  --name                  主进程名(决定 pid/log 文件名)
+  --count                 每个应用的 worker 进程数
+  --static                开启静态文件支持
+  --daemon, -d            守护进程模式
+  --event-loop=DRIVER     auto|select|event|ev|swoole|swow|fiber
+  --profile               开启每请求 CPU 剖析
+  --profile-every=N       每 N 个请求采样一次
+  --reuse-port            启用 SO_REUSEPORT
+  --request-limit=N       每进程处理 N 请求后重启
+  --db-heart-interval=N   数据库连接心跳(秒)
+  --runtime-base=PATH     pid/log/status 文件基准目录
+  -h, --help              显示本帮助
+  -v, --version           显示版本
+
+示例:
+  think-webworker start -d --app-dir=/www/site --count=8
+  think-webworker stop --app-dir=/www/site --name=site1
+  think-webworker status --app-dir=/www/site
+
+USAGE;
     }
 
     /**
@@ -504,14 +563,27 @@ class Bootstrap
         Worker::$eventLoopClass = $map[$driver];
 
         // Swoole: 需在主进程 fork 前开启协程调度, 否则阻塞式 IO 会卡住 reactor
+        // 版本差异:
+        //   Swoole 4.x/5.x: enableCoroutine(bool $enable = true, int $flags = SWOOLE_HOOK_ALL)
+        //   Swoole 6.x:    enableCoroutine(int $flags = SWOOLE_HOOK_ALL)   <- 第一个参数是 flags
         if ($driver === 'swoole' && class_exists('\\Swoole\\Runtime') && method_exists('\\Swoole\\Runtime', 'enableCoroutine')) {
             try {
-                // Swoole 6.x 只接受 1 个参数; 5.x 可传 2 个。用反射判断避免版本差异导致致命错误。
+                $flags = \defined('SWOOLE_HOOK_ALL') ? SWOOLE_HOOK_ALL : 0;
                 $m = new \ReflectionMethod('\\Swoole\\Runtime', 'enableCoroutine');
-                if ($m->getNumberOfParameters() >= 2) {
-                    \Swoole\Runtime::enableCoroutine(true, \defined('SWOOLE_HOOK_ALL') ? SWOOLE_HOOK_ALL : 0);
+                $params = $m->getParameters();
+                $firstType = null;
+                if (isset($params[0]) && $params[0]->hasType()) {
+                    $t = $params[0]->getType();
+                    $firstType = $t instanceof \ReflectionNamedType ? $t->getName() : null;
+                }
+                if ($firstType === 'int') {
+                    // Swoole 6.x: 第一个参数即 flags
+                    \Swoole\Runtime::enableCoroutine($flags);
+                } elseif (count($params) >= 2) {
+                    // Swoole 4.x/5.x: (bool, int)
+                    \Swoole\Runtime::enableCoroutine(true, $flags);
                 } else {
-                    \Swoole\Runtime::enableCoroutine(true);
+                    \Swoole\Runtime::enableCoroutine();
                 }
             } catch (\Throwable $e) {
                 static::warn('Swoole 协程开启失败: ' . $e->getMessage());
