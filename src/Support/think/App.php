@@ -102,7 +102,9 @@ class App extends \think\App
                     $this->delete($name);
                 }
             }
-            // 重置路由与 cookie 实例
+            // 重置 route 与 cookie 实例。
+            // route: Http::dispatchToRoute 会按 routePath 重新绑定缓存的路由实例,
+            //        这里删除旧的引用, 避免残留上一个应用的路由对象。
             $this->delete('route');
             $this->delete('cookie');
         }

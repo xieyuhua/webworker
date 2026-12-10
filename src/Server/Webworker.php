@@ -97,6 +97,12 @@ class Webworker
     protected $requestCount = 0;
 
     /**
+     * 当前 worker 是否正在退役(避免重复触发优雅退出流程)
+     * @var bool
+     */
+    protected $retiring = false;
+
+    /**
      * 架构函数
      * @access public
      * @param array $options 单个应用配置
@@ -340,14 +346,61 @@ class Webworker
         }
 
         // 请求一定数量后退出进程重开, 防止内存溢出
-        // 注: 用实例计数(每个应用/worker 独立), 且延迟到当前请求响应完成后再退出,
-        //     避免截断正在发送的响应(原实现用函数 static 会导致多应用共用计数)。
+        // 注: 用实例计数(每个应用/worker 独立), 且延迟到当前请求响应完成后再退出。
+        // 关键: 这里不能调用 Worker::stopAll() —— 其子进程分支会执行 $worker->stop()
+        //       进而 unlisten()/fclose() 关闭监听 socket。Linux 下监听 fd 是 master 创建、
+        //       子进程继承共享的, 关闭它会导致其它 worker 也收不到新连接, 高并发下客户端
+        //       报 "Couldn't connect to server"。改为延迟 exit(0) 让 master 自动重新 fork。
         $limit = (int) $this->options['request_limit'];
-        if (DIRECTORY_SEPARATOR !== '\\' && $limit > 0 && ++$this->requestCount > $limit) {
+        if (DIRECTORY_SEPARATOR !== '\\' && $limit > 0 && ++$this->requestCount > $limit && !$this->retiring) {
             $this->requestCount = 0;
-            // 本方法在响应 send/close 之后调用, 此时退出是安全的
-            Worker::stopAll();
+            $this->retireWorker();
         }
+    }
+
+    /**
+     * 平滑退役当前 worker(用于 request_limit 防内存增长)
+     *
+     * 直接 exit 会立刻断开该进程上所有 keep-alive 连接, 高并发下客户端会收到
+     * "Couldn't connect to server / Connection reset"。这里分两步优雅退出:
+     *   1. 立即停止接受新连接(pauseAccept, 只影响本进程事件循环, 不关闭共享监听 fd)
+     *   2. 等待本进程现有连接处理完毕(或超时)后再 exit(0), 由 master 自动 fork 新 worker
+     * 各 worker 的退役时机带随机抖动, 避免同一瞬间集体退出。
+     *
+     * @access protected
+     * @return void
+     */
+    protected function retireWorker(): void
+    {
+        $this->retiring = true;
+        // 停止接受新连接(现有连接仍可继续读写)
+        try {
+            $this->worker->pauseAccept();
+        } catch (Throwable $e) {
+            // 忽略
+        }
+
+        // 随机抖动, 错开多 worker 的退役
+        $grace = 0.05 + (mt_rand(0, 500) / 1000.0); // 50~550ms 的额外缓冲
+        $deadline = microtime(true) + $grace + 2.0;  // 最长等待 2.5s
+
+        $tick = function () use (&$tick, $deadline): void {
+            $connCount = 0;
+            try {
+                $connCount = \count($this->worker->connections ?? []);
+            } catch (Throwable $e) {
+                $connCount = 0;
+            }
+            // 连接已清空, 或超过总超时 -> 退出
+            if ($connCount === 0 || microtime(true) >= $deadline) {
+                exit(0);
+            }
+            // 否则稍后再检查一次
+            Timer::add(0.02, $tick, [], false);
+        };
+
+        // 先等待抖动缓冲期, 再开始检查连接
+        Timer::add($grace, $tick, [], false);
     }
 
     /**
