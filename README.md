@@ -10,10 +10,12 @@
 
 | 形态 | 产物 | PHP 来源 | opcache | event | swoole |
 | --- | --- | --- | --- | --- | --- |
-| **A. 单文件二进制** | `dist/think-webworker` | 内嵌 micro.sfx（默认用 Workerman 官方包） | 需自编 | ✅ | ✅（实验性） |
-| **B. 静态 PHP + phar**（推荐） | `php` + `dist/app.phar` | webman 静态 PHP | ✅ 自带 | ✅ 自带 |
+| **A. 单文件二进制**（开箱即用） | `dist/think-webworker` | 内嵌 Workerman 官方 micro.sfx | 扩展存在但 CLI 下禁用 | ✅ | ✅ |
+| **B. 静态 PHP + phar**（推荐生产） | `php` + `dist/app.phar` | webman 静态 PHP | ✅ 可用 | ✅ | ✅ |
 
-详见 [docs/DEPLOY_PHP.md](docs/DEPLOY_PHP.md)。
+> ⚠️ **驱动选择**：`auto` 会优先选 `swoole`，而当前桥接层**不支持同进程请求隔离**，
+> swoole 下并发请求会串数据（详见 [已知限制](#已知限制)）。**生产请显式指定
+> `--event-loop=select` 或 `--event-loop=event`。**
 
 ---
 
@@ -26,34 +28,46 @@
 - 配置来源：内置默认 < 环境变量 < 配置文件（`webworker.env` / `webworker.php`）< 命令行
 - 首次无配置时自动生成配置模板
 - 进程模型：多进程 / 守护进程 / reload / status / stop
-- **事件循环可选**：`select`（默认）/ `event` / `ev` / `swoole` / `swow` / `fiber`
-  - 默认内嵌的 Workerman 官方 micro.sfx 已自带 `event` 与 `swoole`，可直接使用 `--event-loop=event`
-  - `event` 实测稳定（32 并发下约 8,000 RPS）；`swoole` 在当前 phar 组合下存在兼容问题，仅作实验性支持
+- 事件循环可选：`select`（同步，最稳）/ `event` / `ev` / `swoole` / `swow` / `fiber`
+  - 内嵌官方 micro.sfx 自带 `event` 与 `swoole`
+  - 实测（4 worker / 32 连接 / DB 路由）：`select` 13,755 / `event` 13,008 / `swoole` 9,892 RPS
 - 内置 `bench/` 压测与自测脚本，`--profile` 每请求 CPU 剖析
 
 ---
 
 ## 快速开始
 
+### 构建（Linux / WSL / macOS，只需 PHP >= 8.0）
+
 ```bash
-# 1. 构建（Linux / WSL / macOS，打包只需 php >= 8.0）
 bash bin/build.sh
-
-# 2. 启动（自动生成 webworker.env 模板）
-./dist/think-webworker start
-
-# 或直接指定项目目录
-./dist/think-webworker start -d --app-dir=/www/your-site --port=8989
 ```
 
-> 使用 **静态 PHP + phar**（自带 opcache / swoole，推荐）：
-> ```bash
-> curl -L -o php83.tar.gz https://download.workerman.net/php/php-8.3-linux-x86_64.tar.gz
-> tar xzf php83.tar.gz && chmod +x php
-> ./php -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 \
->      dist/app.phar start -d --app-dir=/www/your-site --count=8
-> ```
+产物：
+
+- `dist/app.phar` —— 可被任意 PHP CLI 执行（形态 B）
+- `dist/think-webworker` —— micro.sfx + phar 拼接的单文件（形态 A）
+
+### 运行
+
+```bash
+# 形态 A：直接执行（自动生成 webworker.env 模板）
+./dist/think-webworker start
+
+# 指定项目与端口
+./dist/think-webworker start -d --app-dir=/www/your-site --port=8989 --event-loop=event
+```
+
+```bash
+# 形态 B：静态 PHP + phar（推荐生产，opcache 可用）
+curl -L -o php83.tar.gz https://download.workerman.net/php/php-8.3-linux-x86_64.tar.gz
+tar xzf php83.tar.gz && chmod +x php
+./php -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 \
+     dist/app.phar start -d --app-dir=/www/your-site --count=8 --event-loop=event
+```
+
 > ⚠️ `-d opcache.*` 必须写在 `app.phar` **之前**；`start -d` 的 `-d` 是守护进程。
+> 单文件二进制（micro SAPI）**不识别** `-d ini` / `PHPRC`，详见 [docs/DEPLOY_PHP.md](docs/DEPLOY_PHP.md)。
 
 查看帮助 / 版本：
 
@@ -64,35 +78,12 @@ bash bin/build.sh
 
 ---
 
-## 目录结构
-
-```
-├── src/
-│   ├── Bootstrap.php              # 启动器：argv / 配置 / 多应用 / Worker 编排 / 事件循环
-│   ├── Config.php                 # 配置解析（默认/环境变量/文件/命令行）
-│   ├── Server/Webworker.php       # HTTP Worker：请求 → ThinkPHP → 响应
-│   ├── Support/think/*            # ThinkPHP 桥接类（App/Request/Cookie/...）
-│   ├── Support/http/Response.php  # HTTP 响应（动态 Cookie 下发）
-│   └── Runtime/                   # 内置异步引擎（Workerman 5.2.4 + coroutine）
-├── bin/
-│   ├── build.php                  # 构建：打包 phar + 拼接 micro.sfx
-│   ├── build.sh                   # 构建封装（下载 Workerman 官方 micro.sfx，含 event/swoole）
-│   ├── build-opcache.sh           # 构建含 opcache 的 micro.sfx（可选）
-│   └── build-swoole.sh            # 构建含 swoole 的 micro.sfx（可选）
-├── bench/                         # 压测 / 自测脚本
-├── docs/                          # 完整文档
-├── build/                         # 构建缓存（micro.sfx）
-└── dist/                          # 构建产物（app.phar / think-webworker）
-```
-
----
-
 ## 使用
 
 ### 1. 单项目
 
 ```bash
-./think-webworker start --app-dir=/www/site --port=8989
+./think-webworker start --app-dir=/www/site --port=8989 --event-loop=event
 ```
 
 ### 2. 多目录（一个运行时托管多个项目）
@@ -100,7 +91,8 @@ bash bin/build.sh
 ```bash
 ./think-webworker start \
   --app-dir=/www/tp8-site:8001 \
-  --app-dir=/www/tp6-site:8002
+  --app-dir=/www/tp6-site:8002 \
+  --event-loop=event
 ```
 
 ### 3. 配置文件（首次运行自动生成）
@@ -110,10 +102,11 @@ bash bin/build.sh
 ```dotenv
 WEBWORKER_MASTER_NAME=think-webworker
 WEBWORKER_HOST=0.0.0.0
-WEBWORKER_COUNT=1
+WEBWORKER_COUNT=4
 WEBWORKER_STATIC=false
 WEBWORKER_REQUEST_LIMIT=10000
 WEBWORKER_MAX_PACKAGE_SIZE=10485760
+WEBWORKER_EVENT_LOOP=event
 
 # 应用（DIR 必填；多应用用 APP1_* / APP2_* …）
 APP1_DIR=/www/tp8-site
@@ -164,6 +157,7 @@ Summary  145.21M -                   -        12          0         0       91  
 - **`current qps`**：全站实时 QPS（`total_request` 增量 ÷ 时间间隔，保留 1 位小数）
 - **PROCESS 每行 `qps`**：该进程在**两次 status 之间**的请求数 ÷ 间隔
 - **`status`**：`busy`（处理中）/ `active`（有连接）/ `idle`（空闲）
+- **`exit_status` / `exit_count`**：worker 退出码与累计退出次数（`request_limit` 退役会累加）
 
 ---
 
@@ -181,21 +175,47 @@ Summary  145.21M -                   -        12          0         0       91  
 | `--max-package-size` | 单请求最大字节 |
 | `--db-heart-interval` | 数据库连接心跳（秒，0 关闭） |
 | `--daemon`, `-d` | 守护进程模式 |
-| `--event-loop=DRIVER` | `auto`(默认) / `select` / `event` / `ev` / `swoole` / `swow` / `fiber` |
+| `--event-loop=DRIVER` | `auto` / `select` / `event` / `ev` / `swoole` / `swow` / `fiber` |
 | `--reuse-port` | 启用 SO_REUSEPORT（每进程独立监听） |
 | `--runtime-base=PATH` | pid/log/status/cpu.log 基准目录 |
 | `--profile` | 开启每请求 CPU 剖析（写 `<应用名>.cpu.log`） |
 | `--profile-every=N` | 每 N 个请求采样一次 |
+| `--pid-file` / `--log-file` / `--stdout-file` | 分别指定文件路径 |
 | `-h` / `--help` | 帮助 |
 | `-v` / `--version` | 版本 |
 
 > 弃用告警默认关闭；排查时用 `WEBWORKER_SHOW_DEPRECATIONS=true` 开启。
+> 时区没有命令行参数，用 `WEBWORKER_TIMEZONE` 或配置文件 `timezone`。
+
+---
+
+## 目录结构
+
+```
+├── src/
+│   ├── Bootstrap.php              # 启动器：argv / 配置 / 多应用 / Worker 编排 / 事件循环
+│   ├── Config.php                 # 配置解析（默认/环境变量/文件/命令行）
+│   ├── Server/Webworker.php       # HTTP Worker：请求 → ThinkPHP → 响应
+│   ├── Support/think/*            # ThinkPHP 桥接类（App/Request/Cookie/...）
+│   ├── Support/http/Response.php  # HTTP 响应（动态 Cookie 下发）
+│   └── Runtime/                   # 内置异步引擎（Workerman 5.2.4 + coroutine）
+├── bin/
+│   ├── build.php                  # 构建：打包 phar + 拼接 micro.sfx
+│   ├── build.sh                   # 构建封装（下载 Workerman 官方 micro.sfx）
+│   ├── build-opcache.sh           # 构建含 opcache 的 micro.sfx（可选）
+│   └── build-swoole.sh            # 构建含 swoole 的 micro.sfx（可选）
+├── bench/                         # 压测 / 自测脚本
+├── docs/                          # 完整文档
+├── build/                         # 构建缓存（micro.sfx）
+└── dist/                          # 构建产物（app.phar / think-webworker）
+```
 
 ---
 
 ## 每请求 CPU 剖析
 
-`--profile` 会把每个请求写入 `<应用>/runtime/webworker/<应用名>.cpu.log`，同时提供**可读单位**与**原始微秒**：
+`--profile` 会把每个请求写入 `<应用>/runtime/webworker/<应用名>.cpu.log`（或
+`--runtime-base` 指定目录），同时提供**可读单位**与**原始微秒**：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -229,7 +249,8 @@ GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
 | `wall_us` ≫ `cpu_us` | 在等待（IO/锁） |
 | `inc` 很大 | autoload/include 重 |
 
-按路由聚合：`bash bench/agg_cpu.sh <cpu.log>`。
+> ⚠️ 剖析每请求写文件并加 `LOCK_EX`，高并发下约损失 10~15% 吞吐，**生产建议关闭**。
+> 按路由聚合：`bash bench/agg_cpu.sh <cpu.log>`。
 
 ---
 
@@ -238,7 +259,20 @@ GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
 项目自身安装并启用 `topthink/think-multi-app` 即可，桥接层无需额外配置，
 访问方式与原生一致：`/admin/...`、`/api/...`。
 
-如需把某个 URL 入口文件映射到指定应用，可在配置中设置 `app_entrance_files`。
+如需把某个 URL 入口文件映射到指定应用，在**目标项目**的 `config/webworker.php` 中配置：
+
+```php
+<?php
+return [
+    'app_entrance_files' => [
+        // 访问 /other.php/... 时按 api 应用处理
+        'other.php' => 'api',
+        // 或 ['app_name' => 'api', 'app_path' => 'app/api/']
+    ],
+];
+```
+
+> 该配置属于目标项目的 ThinkPHP 配置，**不是**运行时 `webworker.env` 的配置项。
 
 ---
 
@@ -250,8 +284,37 @@ GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
   `think\*` 版本的项目（互不冲突）。
 - micro SAPI 下显式提供 `PATH_INFO`，保证路由识别。
 - phar **不做逐文件压缩**：多进程 fork 会触发压缩 phar 的 crc32 校验问题。
+- 路由文件按 `routePath` 缓存 `Route` 实例（避免每请求 `include` 导致闭包/规则累积泄漏），
+  **修改路由文件后需 `reload`**。
 - 运行时会在启动时设置时区（配置项 `timezone` > `APP_TIMEZONE`/`TZ` >
   目标项目 `config/app.php` 的 `default_timezone` > `Asia/Shanghai`）。
+
+---
+
+## 已知限制
+
+1. **swoole / swow / fiber 驱动不支持同进程并发请求**
+   这些驱动的每个回调运行在独立协程/Fiber 中，而 ThinkPHP 容器与 Request 是进程级单例。
+   只要请求内发生协程切换（DB、Redis、curl、`usleep` 等），同进程的并发请求就会互相覆盖
+   请求参数与容器状态。实测：8 个并发请求带不同 `?x=`，在 swoole 下 7 个响应拿到别人的 `x`；
+   `select` / `event` 下 8/8 正确。
+   **结论：生产用 `select` 或 `event`；`auto` 会优先选 swoole，务必显式指定。**
+2. **micro SAPI 下 opcache 不可用**
+   官方 micro.sfx 含 Zend OPcache 扩展，但 `opcache.enable_cli` 硬编码为 `0`，
+   `-d`、`PHPRC`、`ini_set` 均无法开启。需要 opcache 请用形态 B（静态 PHP + phar）。
+3. **micro SAPI 不识别 `-d ini` / 外部 php.ini**
+   需要调整 `memory_limit` 等可在业务代码 `ini_set()`（部分可改），或改用形态 B。
+4. **路由/中间件缓存**
+   路由文件按路径缓存实例，修改路由文件后必须 `reload` 或重启。
+5. **`request_limit` 退役**
+   Linux 下到达阈值后 `pauseAccept` → 等待本进程连接清空（最长约 2.5s）→ `exit(0)`，
+   由 master 重新 fork。Windows 下不启用。
+6. **单文件二进制面向 Linux x86_64**
+   其它平台需替换对应 `micro.sfx`（可用 `SFX_URL` 指向 `.sfx` 或含 `micro.sfx` 的 `.tar.gz`）。
+7. **请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局**以兼容现有业务代码
+   （进程内顺序执行，select/event 下安全）。
+8. **自定义请求类需继承 `ThinkWebworker\Bridge\Support\think\Request`**。
+9. **`stop`/`status` 指向不存在的进程时返回 0**（Workerman 行为），脚本判断请结合输出文本。
 
 ---
 
@@ -260,37 +323,10 @@ GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
 | 文档 | 内容 |
 | --- | --- |
 | [docs/CONFIG.md](docs/CONFIG.md) | 完整配置说明（env / php / 环境变量 / 命令行，全部配置项） |
-| [docs/DEPLOY_PHP.md](docs/DEPLOY_PHP.md) | 部署方式：micro 单文件 vs 静态 PHP+phar（opcache / swoole） |
-| [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | 事件循环驱动与 Swoole 版本选型 |
-| [docs/BENCHMARK.md](docs/BENCHMARK.md) | 性能基准（vs PHP-FPM、v4 vs v5、opcache、profiling） |
+| [docs/DEPLOY_PHP.md](docs/DEPLOY_PHP.md) | 部署方式：micro 单文件 vs 静态 PHP + phar（opcache / ini / 选型） |
+| [docs/EVENT_LOOP.md](docs/EVENT_LOOP.md) | 事件循环驱动、Swoole 协程细节与并发限制 |
+| [docs/BENCHMARK.md](docs/BENCHMARK.md) | 性能基准（驱动对比、vs PHP-FPM、v4 vs v5、剖析） |
 | [docs/SCENARIOS.md](docs/SCENARIOS.md) | 适用场景与选型指南（CPU 高 / IO 高 / 何时用） |
 
 压测脚本在 [`bench/`](bench/)：`setup_fixture.sh`、`smoke_test.sh`、`loadgen.py`、
 `bench_runtime.sh`、`bench_fpm.sh`、`agg_cpu.sh`、`run_all.sh`。
-
----
-
-## 关于 opcache / JIT（常见疑问）
-
-- **opcache 加速的是"读取+解析+编译 PHP 文件"，不是"执行 PHP 逻辑"。**
-  它对本运行时的主要收益来自每请求被 `include` 的**路由/配置文件**，实测 DB 路由约 **+25%**；
-  零业务路由无显著差异。
-- **JIT 理论上能加速计算**，但 PHP Web 业务的热点在 C 扩展（PDO、json、mbstring、array）与 ORM，
-  JIT 触及不到，实测收益常在 ±5%，且每进程多占 64~100MB 内存。
-- **想真正降低计算 CPU**：优化业务（去 N+1、批量查询、减少循环/对象创建、把聚合下推 SQL），
-  这是 5~10 倍收益的来源。
-
----
-
-## 已知限制
-
-- 单文件二进制面向 **Linux x86_64**；其它平台需替换对应 `micro.sfx`。
-- 内嵌 PHP 版本由 `build/micro.sfx` 决定（当前为 Workerman 官方 PHP 8.3.37 包，自带
-  event/swoole/redis/imagick/mongodb 等约 66 个扩展）。可通过 `SFX_URL` 环境变量替换为其它
-  micro.sfx（支持直接 `.sfx` 或含 micro.sfx 的 `.tar.gz`）。
-- 内嵌 micro SAPI 下 `opcache.enable_cli` 默认关闭，且外部 ini 不生效；如需 opcache 请使用
-  静态 PHP + phar 形态（推荐）或用 `bin/build-opcache.sh` 自编并硬编码 ini。
-- micro SAPI 进程退出码恒为 0（PHP micro 的已知行为），不影响服务运行。
-- 请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局以兼容现有业务代码（进程内顺序执行）。
-- 自定义请求类需继承 `ThinkWebworker\Bridge\Support\think\Request`。
-- ThinkPHP 容器为进程级静态单例，**当前不支持多协程并发处理同一进程内的请求**（未启用请求级协程）。

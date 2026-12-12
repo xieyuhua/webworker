@@ -509,7 +509,7 @@ USAGE;
     /**
      * 选择并校验事件循环驱动
      * @access protected
-     * @param string $driver auto|select|event|ev|libevent|swoole
+     * @param string $driver auto|select|event|ev|swoole|swow|fiber
      * @return void
      */
     protected static function configureEventLoop(string $driver): void

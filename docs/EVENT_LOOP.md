@@ -1,120 +1,147 @@
 # 事件循环驱动与 Swoole 支持
 
-本文说明运行时底层（基于 Workerman 5.2）如何选择网络事件循环驱动，以及如何启用 Swoole 驱动。
+本文说明运行时底层（基于 Workerman 5.2.4）如何选择网络事件循环驱动、Swoole 协程细节，
+以及**必须了解的并发限制**。
 
 ## 1. 概念澄清
 
-- 运行时底层用 **事件循环（event loop）** 处理网络 IO，**默认是 `Select`**（`stream_select`，跨平台、零依赖）。
-- 所谓「Workerman 支持 Swoole」指的是：可以**把事件循环换成 Swoole 的事件循环**（`Swoole\Event`），从而获得基于 epoll 的高效 IO 与协程能力。
-- **它不是**「Swoole 直接接管 HTTP 请求」——HTTP 协议解析、路由、ThinkPHP 请求处理仍由本运行时 + ThinkPHP 完成。
+- 运行时用 **事件循环（event loop）** 处理网络 IO，默认由 `auto` 探测。
+- 「支持 Swoole」指**把事件循环换成 `Swoole\Event`**，并可开启协程 hook；
+  HTTP 协议解析、路由、ThinkPHP 请求处理仍由本运行时完成。
+- `select` / `event` / `ev` 驱动下，**每个请求回调同步执行完才处理下一个**，请求之间天然隔离。
+- `swoole` / `swow` / `fiber` 驱动下，**每个回调运行在独立协程/Fiber 中**，可交错执行。
 
 ## 2. 支持的驱动
 
-| 驱动(`--event-loop`) | 依赖扩展 | 说明 |
-| --- | --- | --- |
-| `select` | 无 | 默认，`stream_select`，最稳，跨平台 |
-| `event` | `ext-event` | libevent，高性能 |
-| `ev` | `ext-ev` | libev，高性能 |
-| `libevent` | `ext-libevent` | 传统 libevent |
-| `swoole` | `ext-swoole` | Swoole 事件循环 + 可开启协程 hook |
-| `auto`（默认） | — | 依次探测 swoole→event→ev→libevent，都没有则用 select |
+| 驱动(`--event-loop`) | 依赖扩展 | 执行模型 | 请求隔离 | 说明 |
+| --- | --- | --- | --- | --- |
+| `select` | 无 | 同步 | ✅ | `stream_select`，跨平台，最稳 |
+| `event` | `ext-event` | 同步 | ✅ | libevent，性能与 select 基本持平 |
+| `ev` | `ext-ev` | 同步 | ✅ | libev |
+| `swoole` | `ext-swoole` | 协程 | ❌ | 协程调度有开销，实测更慢 |
+| `swow` | `ext-swow` | 协程 | ❌ | 与 swoole 同理 |
+| `fiber` | `revolt/event-loop` | Fiber | ❌ | 与 swoole 同理 |
+| `auto`（默认） | — | — | — | 依次探测 swoole→event→ev→swow，都没有则 select |
 
-> 选择逻辑见 `src/Runtime/Worker.php::getEventLoopName()` 与本项目 `src/Bootstrap.php::configureEventLoop()`。
-> 注意：Workerman 5.x 已内置 `Events/Swoole.php`、`Events/Ev.php`、`Events/Fiber.php`、`Events/Swow.php`，本项目显式指定 `--event-loop=swoole` 即可选中（v4 时代上游默认列表缺少 swoole，本项目曾补齐）。
+> ⚠️ `auto` 在官方 micro.sfx（自带 swoole）下会选中 **swoole**。
+> 由于下文第 6 节的限制，**生产请显式指定 `select` 或 `event`**。
 
-## 3. Swoole 版本如何选择（按代码判断）
+选择逻辑见 `src/Bootstrap.php::configureEventLoop()`。
 
-适配器 `src/Runtime/Events/Swoole.php` 使用的 API：
-`Swoole\Event::{add,del,set,wait,exit}`、`Swoole\Coroutine::{cancel,listCoroutines}`、`Swoole\Timer::{tick,clear}`、`SWOOLE_EVENT_READ/WRITE`、`pcntl_signal`。
+## 3. 版本要求
 
-- 这些 API 自 **Swoole 4.0** 起就存在 ⇒ 代码最低适配 **Swoole 4.0**。
-- 但 **Swoole 4.x 无法在 PHP 8.x 上编译运行**；本项目内嵌 **PHP 8.3** ⇒ 必须用 **Swoole 5.x**。
-- **结论（当前 PHP 8.3 运行时）：使用 Swoole 5.x（建议 5.1.x）。** 适配器代码无需改动。
+适配器 `src/Runtime/Events/Swoole.php` 使用的 API 自 Swoole 4.0 起就存在，但：
 
-| 内嵌 PHP | 可用 Swoole |
-| --- | --- |
-| 8.0 / 8.1 | 4.8.x（或 5.x） |
-| 8.2 / 8.3 / 8.4 | **5.x** |
+- Swoole 4.x 无法在 PHP 8.x 上编译运行；
+- 本项目内嵌 PHP 8.3 ⇒ 必须用 **Swoole 5.x / 6.x**（当前官方 micro.sfx 为 **6.2.6**）。
 
-## 4. 前提：内嵌 PHP 必须包含 swoole 扩展
+`Bootstrap::configureEventLoop()` 会通过反射兼容两种签名：
 
-官方预编译的 `micro.sfx` **默认不含 swoole**。使用前请确认：
+```php
+// Swoole 4.x / 5.x
+Swoole\Runtime::enableCoroutine(true, $flags);
+// Swoole 6.x（第一个参数即 flags）
+Swoole\Runtime::enableCoroutine($flags);
+```
+
+## 4. 内嵌 PHP 是否含扩展
+
+官方 Workerman micro.sfx（默认下载源）**已含** `event`、`swoole` 等 66 个扩展，可直接使用。
+若替换为其它 micro.sfx，可用检测脚本确认：
 
 ```bash
-# 用一个检测脚本判断当前二进制是否含 swoole
 cat > /tmp/chk.php <<'PHP'
-<?php echo "swoole=", extension_loaded('swoole') ? '1' : '0', "\n";
+<?php echo "swoole=", extension_loaded('swoole') ? SWOOLE_VERSION : '0',
+      " event=", extension_loaded('event') ? '1' : '0', "\n";
 PHP
 cat build/micro.sfx /tmp/chk.php > /tmp/chk.bin && chmod +x /tmp/chk.bin && /tmp/chk.bin
 ```
 
-若输出 `swoole=0`，需用 [static-php-cli](https://static-php.dev)（`spc`）自行编译**含 swoole 的 micro.sfx**，替换 `build/micro.sfx` 后重新打包。
+若输出 `swoole=0`，需自行编译（见 `bin/build-swoole.sh`）或换回官方 sfx。
 
-**一键脚本（推荐，在 Linux x86_64 构建机上）：**
+## 5. 协程 hook 的取舍
 
-```bash
-# 默认 PHP 8.3 + swoole(spc 自动拉取兼容的 Swoole 5.x)，并自动重新打包二进制
-bash bin/build-swoole.sh
-
-# 自定义扩展/版本
-PHP_VER=8.3 EXTS="$EXTS,swoole" bash bin/build-swoole.sh
-# 只生成 micro.sfx、不重打包
-SKIP_REBUILD=1 bash bin/build-swoole.sh
-```
-
-脚本会自动：下载 spc → 编译含 swoole 的 micro.sfx → 校验 `swoole=1` →（可选）调用 `build.php` 重打包。
-
-**手动等价步骤：**
-
-```bash
-spc build "bcmath,ctype,curl,dom,fileinfo,filter,gd,mbstring,mysqlnd,pdo_mysql,pdo_sqlite,redis,session,sockets,sqlite3,tokenizer,xml,zip,swoole" \
-    --build-micro --with-libs=libcares
-# 产物通常在 buildroot/bin/micro.sfx，复制到 build/micro.sfx 后：
-php -d phar.readonly=0 bin/build.php
-```
-
-> spc 会按目标 PHP 版本自动拉取兼容的 swoole 源码（8.3 对应 Swoole 5.x）。
-> 构建环境如需修复，先运行 `spc doctor`。
-
-## 5. 启用 Swoole 驱动
-
-```bash
-# 命令行
-./think-webworker start --app-dir=/www/site --count=4 --event-loop=swoole
-
-# 或 webworker.env / 环境变量
-WEBWORKER_EVENT_LOOP=swoole
-```
-
-启动横幅的 `Event-Loop:` 会显示 `...\Runtime\Events\Swoole` 即表示生效。
-
-若内嵌 PHP 不含 swoole 却指定 `--event-loop=swoole`，启动会**明确报错**并提示如何修复，不会静默退回。
-
-## 6. 关于协程（重要）
-
-Swoole 事件循环里，**请求内的同步阻塞 IO（PDO/curl/文件）默认会阻塞整个 reactor**，除非开启协程 hook。本运行时在选定 `swoole` 驱动时，会在 fork 前**自动执行**：
+选定 `swoole` 驱动时，`Bootstrap` 在 fork 前开启协程 hook：
 
 ```php
-Swoole\Runtime::enableCoroutine(true, SWOOLE_HOOK_ALL);
+$flags = SWOOLE_HOOK_ALL;
+// 排除两个会破坏 phar 自动加载 / 输出语义的 hook
+$flags &= ~SWOOLE_HOOK_FILE;   // 否则 phar:// 内 require 失败 → Class not found
+$flags &= ~SWOOLE_HOOK_STDIO;  // 避免接管标准输出/错误
+Swoole\Runtime::enableCoroutine($flags);  // 或 (true, $flags)
 ```
 
-从而让 PDO、curl、stream、文件等阻塞调用在协程内变成非阻塞，单进程可在等待 IO 时处理其它请求——这是 IO 密集场景的主要收益来源。
+**为什么排除 `SWOOLE_HOOK_FILE`**：它接管 `is_file/file_get_contents/include` 等，
+在 phar 内会导致桥接类加载失败，表现为启动后首个请求报
+`Class "ThinkWebworker\Bridge\Runtime\Protocols\Http\Request" not found`。
 
-> 异步收益的前提：业务代码不要 `exit/die`、不要跨协程共享可变状态；数据库/Redis 连接需注意协程隔离（可在 `db_heart_interval`、连接池层面处理）。
+`Swoole.php` 驱动构造函数里也做了同样的排除（`Coroutine::set(['hook_flags' => ...])`）。
+
+## 6. 并发限制（重要）
+
+**swoole / swow / fiber 驱动不支持同进程内并发处理多个请求。**
+
+原因：
+
+- 这些驱动的每个连接回调（`onMessage`）在独立协程中执行；
+- ThinkPHP 容器、`think\Request`、`Config` 等是**进程级单例**，桥接层的请求重置
+  （`App::reinitialize` / `Request::initData`）假设「同一时刻只有一个请求」；
+- 请求内一旦发生协程切换（PDO、Redis、curl、`usleep`、stream 等被 hook 的调用），
+  另一个请求就会开始执行并覆盖这些单例。
+
+实测（1 worker，8 个并发请求 `GET /race?x=reqN`，处理中 `usleep(200ms)` 后再次读取参数）：
+
+| 驱动 | 结果 |
+| --- | --- |
+| `select` | 8/8 请求 `x1 === x2`（正确） |
+| `event` | 8/8 正确 |
+| `swoole` | **7/8 错误**：`x1=reqN` 但 `x2=req7`（被最后到达的请求覆盖） |
+
+> 该测试已从 fixture 中移除，复现方法见本节末尾。
+
+**结论与建议**：
+
+- 生产使用 `select` 或 `event`；
+- 不要依赖 `auto`（会选中 swoole）；
+- 若确实需要协程并发，需要改造为请求级容器隔离（当前未实现）；
+- `swoole` 驱动本身仍可用于验证、单请求场景；其 `exit()` 语义已修复
+  （协程内 `exit` 不再产生 `ExitException` 日志或死锁警告）。
+
+### 复现脚本
+
+在测试项目 `app/controller/Race.php`：
+
+```php
+<?php
+namespace app\controller;
+class Race
+{
+    public function index()
+    {
+        $x1 = app()->request->param('x');
+        usleep(200000);
+        $x2 = app()->request->param('x');
+        return json_encode(['x1' => $x1, 'x2' => $x2, 'same' => $x1 === $x2]);
+    }
+}
+```
+
+路由 `Route::get('race', 'Race/index');`，然后 1 worker + 8 并发请求对比。
 
 ## 7. 选型建议
 
 | 场景 | 建议 |
 | --- | --- |
-| 普通 Web/API，稳定优先 | 默认 `select` 即可；追求性能可上 `event`/`ev` |
-| IO 密集（大量 DB/外部 API，同步写法） | `swoole`（自动开启协程 hook），显著提升单进程并发 |
-| 纯 CPU 密集 | `select`/`event` 差别不大，靠增加 `--count`（=CPU 核数）扩容 |
-| 不想自行编译扩展 | 保持 `select`（功能完整，仅是 IO 模型不同） |
+| 普通 Web/API（默认） | `--event-loop=event`（同步、隔离正确，性能与 select 基本持平） |
+| 追求零依赖 / 兼容性 | `--event-loop=select` |
+| 单请求验证、压测 swoole 驱动 | `--event-loop=swoole`（勿用于并发业务） |
+| 纯 CPU 密集 | `select`/`event` 均可，靠 `--count`（≈CPU 核数）扩容 |
 
 ## 8. 排查清单
 
-- `Event-Loop:` 显示的是什么？不是 `Swoole` 说明没生效。
-- 当前内嵌 PHP 是否含 swoole？（第 4 节检测脚本）
-- Swoole 大版本是否与 PHP 匹配？（PHP8.3 → Swoole 5.x）
-- 用 `swoole` 后吞吐没提升？确认是 **IO 密集**负载（协程才有意义），并确认 `enableCoroutine` 已调用（日志/`Swoole\Runtime::getHookFlags()`）。
-- 报错 `需要 PHP 扩展 "swoole"`：内嵌 PHP 没有该扩展，需重编 micro.sfx。
+- 启动横幅的 `event-loop` 列显示的是什么？`auto` 下多半是 `swoole`。
+- 是否出现请求串数据 / 参数错乱？→ 立即改用 `select`/`event`。
+- 日志出现 `Class ... not found` 且使用 swoole → 确认已排除 `SWOOLE_HOOK_FILE`。
+- 日志出现 `all coroutines are asleep - deadlock!` → 旧版本 `exit()` 处理问题，
+  当前版本在退出前会取消并等待协程退栈。
+- 报错 `需要 PHP 扩展 "swoole"`：当前 PHP 不含该扩展，换官方 sfx 或 `--event-loop=select`。

@@ -22,6 +22,7 @@ WEBWORKER_STATIC=false
 WEBWORKER_REQUEST_LIMIT=10000
 WEBWORKER_MAX_PACKAGE_SIZE=10485760
 WEBWORKER_DB_HEART_INTERVAL=0
+WEBWORKER_EVENT_LOOP=event
 
 # 应用(一个二进制可托管多个目录/项目; DIR 必填)
 APP1_DIR=/www/site1
@@ -58,7 +59,8 @@ return [
     'profile'      => false,
     'profile_every'=> 1,
     'reuse_port'   => false,
-    'event_loop'   => 'auto',
+    'event_loop'   => 'event',
+    'timezone'     => 'Asia/Shanghai',
 
     'apps' => [
         ['dir' => '/www/site1', 'port' => 8001, 'name' => 'site1'],
@@ -76,8 +78,6 @@ WEBWORKER_PROFILE=true WEBWORKER_PROFILE_EVERY=100 \
 APP1_DIR=/www/site1 APP1_PORT=8001 \
 ./think-webworker start -d
 ```
-
-也可用 `WEBWORKER_APP_DIR=/www/site` 指定单应用目录（等价于命令行 `--app-dir`）。
 
 ---
 
@@ -99,8 +99,12 @@ APP1_DIR=/www/site1 APP1_PORT=8001 \
 | `WEBWORKER_SHOW_DEPRECATIONS` | 是否显示 PHP DEPRECATED 告警 | `false` |
 | `WEBWORKER_PROFILE` | 每请求 CPU 剖析（写 `<应用名>.cpu.log`） | `false` |
 | `WEBWORKER_PROFILE_EVERY` | 每 N 个请求采样一次 | `1` |
-| `WEBWORKER_EVENT_LOOP` | 事件循环驱动 `auto/select/event/ev/libevent/swoole` | `auto` |
+| `WEBWORKER_EVENT_LOOP` | 事件循环驱动 `auto/select/event/ev/swoole/swow/fiber` | `auto` |
 | `WEBWORKER_REUSE_PORT` | 启用 SO_REUSEPORT（每进程独立监听） | `false` |
+| `WEBWORKER_TIMEZONE` | 时区；留空则读目标项目 `default_timezone`，再兜底 `Asia/Shanghai` | `''` |
+
+> ⚠️ `event_loop=auto` 会**优先选 swoole**，而 swoole 驱动不支持同进程并发请求隔离
+> （详见 [EVENT_LOOP.md](EVENT_LOOP.md#6-并发限制重要)）。生产请显式配置 `select` 或 `event`。
 
 ### 应用项（每个应用一份，`n` 省略时为单应用）
 
@@ -115,7 +119,15 @@ APP1_DIR=/www/site1 APP1_PORT=8001 \
 | `APPn_REQUEST_LIMIT` | 覆盖全局重启阈值 | 否 |
 | `APPn_MAX_PACKAGE_SIZE` | 覆盖全局包大小 | 否 |
 | `APPn_DB_HEART_INTERVAL` | 覆盖全局 DB 心跳 | 否 |
-| `APPn_PROFILE` / `APPn_PROFILE_EVERY` | 按应用开启剖析 | 否 |
+
+> `APPn_*` 的覆盖范围仅限上表字段；`profile` / `event_loop` / `reuse_port` 等
+> 只能通过 PHP 配置文件的 `apps[]` 数组按应用指定（`Config::$appKeys`）。
+
+### 目标项目内的配置（不属于运行时配置）
+
+| 位置 | 用途 |
+| --- | --- |
+| `<项目>/config/webworker.php` | `app_entrance_files`：把入口脚本映射到指定应用，如 `['other.php' => 'api']` |
 
 ---
 
@@ -148,6 +160,7 @@ APP1_DIR=/www/site1 APP1_PORT=8001 \
 WEBWORKER_MASTER_NAME=myapp
 WEBWORKER_COUNT=4
 WEBWORKER_STATIC=true
+WEBWORKER_EVENT_LOOP=event
 APP1_DIR=/www/myapp
 APP1_PORT=8989
 ```
@@ -155,6 +168,7 @@ APP1_PORT=8989
 **一个二进制托管 TP8 + TP6 两个项目：**
 ```dotenv
 WEBWORKER_MASTER_NAME=gateway
+WEBWORKER_EVENT_LOOP=event
 APP1_DIR=/www/tp8-site
 APP1_PORT=8001
 APP1_NAME=site8
@@ -176,5 +190,7 @@ WEBWORKER_PROFILE_EVERY=100
 
 - **`stop` / `status` / `reload` 必须与 `start` 使用同一份配置**（同样的 `master_name` 与 `app-dir`），否则找不到同一个 pid/status 文件。
 - 修改配置或更换二进制后，请先 `stop` 旧进程再 `start`，否则旧常驻进程仍跑旧代码。
-- 事件循环依赖对应的 PHP 扩展；官方预编译 micro.sfx 通常只含 `select`。需要 `swoole/event` 请用 `bin/build-swoole.sh` 重编（见 [EVENT_LOOP.md](EVENT_LOOP.md)）。
+- 事件循环依赖对应的 PHP 扩展。当前内嵌的 Workerman 官方 micro.sfx 已自带 `event` 与
+  `swoole`；其它 `micro.sfx` 未必包含（见 [EVENT_LOOP.md](EVENT_LOOP.md)）。
 - 目标项目 `runtime/` 目录需对运行用户可写（日志、session、缓存等）。
+- `--profile` 高并发下约损失 10~15% 吞吐（每请求 `LOCK_EX` 写文件），生产建议关闭。

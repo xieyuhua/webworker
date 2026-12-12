@@ -67,9 +67,10 @@ class Config
             'profile_every' => 1,
             // 是否使用 SO_REUSEPORT(每个 worker 进程独立监听, 由内核分发连接, 一般可提升多核吞吐)
             'reuse_port' => false,
-            // 事件循环驱动: auto | select | event | ev | libevent | swoole
-            //   auto = 按可用扩展自动选择(优先高性能扩展, 无则 select)
-            //   swoole = 使用 Swoole 事件循环(需内嵌 PHP 含 swoole 扩展, 且版本与 PHP 匹配, 如 PHP8.3 用 Swoole 5.x)
+            // 事件循环驱动: auto | select | event | ev | swoole | swow | fiber
+            //   auto = 按可用扩展自动选择(优先 swoole/event/ev/swow, 无则 select)
+            //   注意: 官方 micro.sfx 下 auto 会选中 swoole, 而 swoole/swow/fiber 驱动
+            //   不支持同进程并发请求隔离, 生产请显式设为 select 或 event
             'event_loop' => 'auto',
             // 时区: 影响 start time / 运行时日志时间; 留空则读目标项目 config/app.php 的
             // default_timezone, 再兜底为 Asia/Shanghai
@@ -134,10 +135,11 @@ WEBWORKER_PROFILE_EVERY=1
 
 # ---- 事件循环驱动 ----
 # auto    = 按可用扩展自动选择(优先 swoole/event/ev, 否则 select)
-# select  = 内置 stream_select(零依赖, 默认最稳)
-# event   = 需 ext-event;  ev = 需 ext-ev;  libevent = 需 ext-libevent
-# swoole  = 需内嵌 PHP 含 swoole 扩展(PHP8.3 用 Swoole 5.x), 会自动开启协程
-# 注意: 当前官方预编译 micro.sfx 不含 swoole/event 等, 默认只能 select
+# select  = 内置 stream_select(零依赖, 同步模型, 请求隔离正确)
+# event   = 需 ext-event;  ev = 需 ext-ev
+# swoole  = 需 ext-swoole, 会自动开启协程(注意: 协程并发下请求会串数据)
+# 注意: 官方 micro.sfx 自带 swoole/event, auto 会选中 swoole。
+#       生产请显式设为 select 或 event, 详见 docs/EVENT_LOOP.md
 WEBWORKER_EVENT_LOOP=auto
 
 # 是否启用 SO_REUSEPORT(每进程独立监听由内核分发; 部分高核数场景更快)
@@ -153,7 +155,7 @@ WEBWORKER_TIMEZONE=
 # 单应用可写 APP_DIR / APP_PORT / APP_NAME;
 # 多应用用 APP1_*、APP2_* ... 依次递增(DIR 必填, 其余可选, 端口缺省自动+1)
 # 每个应用还可以覆盖全局项: APPn_HOST/COUNT/STATIC/REQUEST_LIMIT/
-#   MAX_PACKAGE_SIZE/DB_HEART_INTERVAL/PROFILE/PROFILE_EVERY 等
+#   MAX_PACKAGE_SIZE/DB_HEART_INTERVAL
 
 # ---- 应用 1(必填) ----
 APP1_DIR=/www/site1
@@ -161,8 +163,6 @@ APP1_PORT=8001
 APP1_NAME=site1
 # APP1_COUNT=2
 # APP1_STATIC=true
-# APP1_PROFILE=false
-# APP1_PROFILE_EVERY=1
 
 # ---- 应用 2(可选) ----
 # APP2_DIR=/www/site2
