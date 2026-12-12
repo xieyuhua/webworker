@@ -216,6 +216,9 @@ ENV;
             }
         }
 
+        // 主进程名会拼进 pid/log/stdout/status 文件路径, 统一净化防路径穿越
+        $globals['master_name'] = static::sanitizeName($globals['master_name'] ?? '', 'think-webworker');
+
         // 6. 规整应用: 合并全局默认, 校验, 分配默认端口/名称
         $apps = static::normalizeApps($apps, $globals);
 
@@ -282,7 +285,9 @@ ENV;
         ksort($indexes);
         $apps = [];
         foreach (array_keys($indexes) as $idx) {
-            $prefix = $idx === '0' ? 'APP_' : ('APP' . $idx . '_');
+            // 注意: 数字字符串键会被 PHP 转成 int, 必须转回字符串再比较,
+            // 否则 "0"(APP_DIR 简写) 永远匹配不到, 单应用简写会失效
+            $prefix = (string) $idx === '0' ? 'APP_' : ('APP' . $idx . '_');
             $app = [];
             foreach ($appFieldMap as $suffix => [$field, $type]) {
                 $key = $prefix . $suffix;
@@ -438,10 +443,11 @@ ENV;
             if (empty($norm['port'])) {
                 $norm['port'] = $basePort + $i;
             }
-            // 名称缺省用目录名
+            // 名称缺省用目录名; 统一净化, 防止拼接路径时穿越
             if (empty($norm['name'])) {
                 $norm['name'] = basename(rtrim((string) $norm['dir'], '/\\')) ?: ('app' . ($i + 1));
             }
+            $norm['name'] = static::sanitizeName($norm['name'], 'app' . ($i + 1));
             $norm['port'] = (int) $norm['port'];
             $norm['count'] = max(1, (int) $norm['count']);
             $norm['request_limit'] = (int) $norm['request_limit'];
@@ -475,6 +481,29 @@ ENV;
         }
 
         return $result;
+    }
+
+    /**
+     * 净化名称(主进程名 / 应用名)
+     *
+     * 名称会拼进 pid/log/stdout/cpu.log 的文件路径, 必须禁止路径分隔符与
+     * ".." 等穿越片段, 否则 `--name=../../tmp/x` 可将文件写到基准目录之外。
+     * 规则: 仅保留字母/数字/下划线/连字符/点(点不能是 ".."), 其余替换为下划线;
+     *       结果为空时回退到 fallback。
+     *
+     * @param mixed  $value
+     * @param string $fallback
+     * @return string
+     */
+    protected static function sanitizeName($value, string $fallback): string
+    {
+        $name = trim((string) $value);
+        if ($name === '' || $name === '.' || $name === '..') {
+            return $fallback;
+        }
+        $name = preg_replace('/[^A-Za-z0-9_.\-]+/', '_', $name) ?? '';
+        $name = trim($name, '.');
+        return $name === '' ? $fallback : $name;
     }
 
     /**
