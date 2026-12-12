@@ -32,9 +32,16 @@ $sfxFile  = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx';
 $pharFile = $distDir . DIRECTORY_SEPARATOR . 'app.phar';
 $binFile  = $distDir . DIRECTORY_SEPARATOR . 'think-webworker';
 
-// micro.sfx 下载地址(PHP 8.3.32, Linux x86_64, 自带 pcntl/posix/sockets/PDO/redis 等)
-// 需要 opcache / swoole 等额外扩展时, 用 bin/build-opcache.sh 或 bin/build-swoole.sh 自编
-const SFX_URL = 'https://dl.static-php.dev/static-php-cli/common/php-8.3.32-micro-linux-x86_64.tar.gz';
+// micro.sfx 下载地址(Linux x86_64)
+//
+// 默认使用 Workerman 官方微运行时(GitHub: workerman.net), 自带 event / swoole / redis /
+// imagick / mongodb / amqp / sodium 等约 66 个扩展, 无需自行编译即可支持:
+//   --event-loop=event / --event-loop=swoole
+// 如需更换为其它版本(含更少扩展), 可用环境变量覆盖:
+//   SFX_URL=https://dl.static-php.dev/static-php-cli/common/php-8.3.32-micro-linux-x86_64.tar.gz bash bin/build.sh
+//
+// 支持两种资源格式: 直接的 .sfx 文件, 或包含 micro.sfx 的 .tar.gz 包(自动识别并以文件头 gzip 魔数判断)。
+define('SFX_URL', getenv('SFX_URL') ?: 'https://download.workerman.net/php/php8.3.micro.sfx');
 
 function ensureDir(string $dir): void
 {
@@ -61,45 +68,53 @@ ensureDir($distDir);
 // 1. 准备 micro.sfx
 if (! is_file($sfxFile) || filesize($sfxFile) < 1000000) {
     info('未发现 micro.sfx, 开始下载 ' . SFX_URL);
-    $tmpTar = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx.tar.gz';
-    if (! download(SFX_URL, $tmpTar)) {
-        fail('micro.sfx 下载失败, 请手动下载后放入 ' . $sfxFile);
+    $tmpFile = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx.download';
+    if (! download(SFX_URL, $tmpFile)) {
+        fail('micro.sfx 下载失败, 请手动下载后放入 ' . $sfxFile . '(或设置 SFX_URL 指向可用地址)');
     }
-    // 从 tar.gz 中提取 micro.sfx
-    try {
-        $phar = new PharData($tmpTar);
-        if (! isset($phar['micro.sfx'])) {
-            // 某些包内为嵌套目录, 递归查找
-            $found = null;
-            $it    = new RecursiveIteratorIterator($phar);
-            foreach ($it as $file) {
-                if (basename($file->getPathname()) === 'micro.sfx') {
-                    $found = $file->getPathname();
-                    break;
+
+    // 判断格式: 以 gzip 魔数 0x1f 0x8b 开头则为 tar.gz, 需要解包; 否则视作直接的 .sfx
+    $fp    = fopen($tmpFile, 'rb');
+    $magic = fread($fp, 2);
+    fclose($fp);
+
+    if ($magic === "\x1f\x8b") {
+        // tar.gz: 解包提取其中的 micro.sfx
+        try {
+            $phar      = new PharData($tmpFile);
+            $extracted = null;
+            if (! isset($phar['micro.sfx'])) {
+                $found = null;
+                foreach (new RecursiveIteratorIterator($phar) as $f) {
+                    if (basename($f->getPathname()) === 'micro.sfx') {
+                        $found = $f->getPathname();
+                        break;
+                    }
                 }
+                if ($found === null) {
+                    fail('压缩包中未找到 micro.sfx');
+                }
+                $relative = str_replace($phar->getPath() . DIRECTORY_SEPARATOR, '', $found);
+                $phar->extractTo($buildDir, $relative, true);
+                $extracted = $buildDir . DIRECTORY_SEPARATOR . $relative;
+            } else {
+                $phar->extractTo($buildDir, 'micro.sfx', true);
+                $extracted = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx';
             }
-            if ($found === null) {
-                fail('压缩包中未找到 micro.sfx');
-            }
-            $phar->extractTo($buildDir, str_replace($phar->getPath() . DIRECTORY_SEPARATOR, '', $found), true);
-            $extracted = $buildDir . DIRECTORY_SEPARATOR . str_replace($phar->getPath() . DIRECTORY_SEPARATOR, '', $found);
-        } else {
-            $phar->extractTo($buildDir, 'micro.sfx', true);
-            $extracted = $buildDir . DIRECTORY_SEPARATOR . 'micro.sfx';
-        }
-        @unlink($tmpTar);
-    } catch (Throwable $e) {
-        fail('micro.sfx 解压失败: ' . $e->getMessage());
-    }
-    if (! is_file($sfxFile)) {
-        // extractTo 可能落在不同位置, 兜底复制
-        if (isset($extracted) && is_file($extracted)) {
             @copy($extracted, $sfxFile);
+        } catch (Throwable $e) {
+            fail('micro.sfx 解压失败: ' . $e->getMessage());
         }
+    } else {
+        // 直接的 .sfx 可执行文件
+        @copy($tmpFile, $sfxFile);
     }
-    if (! is_file($sfxFile)) {
+    @unlink($tmpFile);
+
+    if (! is_file($sfxFile) || filesize($sfxFile) < 1000000) {
         fail('micro.sfx 提取失败');
     }
+    @chmod($sfxFile, 0755);
     info('micro.sfx 就绪: ' . number_format(filesize($sfxFile) / 1048576, 2) . ' MB');
 } else {
     info('复用已存在的 micro.sfx');

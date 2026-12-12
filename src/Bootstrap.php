@@ -569,6 +569,13 @@ USAGE;
         if ($driver === 'swoole' && class_exists('\\Swoole\\Runtime') && method_exists('\\Swoole\\Runtime', 'enableCoroutine')) {
             try {
                 $flags = \defined('SWOOLE_HOOK_ALL') ? SWOOLE_HOOK_ALL : 0;
+                // 排除文件相关 hook: SWOOLE_HOOK_FILE 会接管文件 IO, 导致 phar:// 内的 require
+                // 失败(表现为 Class not found)。网络/PDO/curl/sleep 的协程化仍然保留。
+                foreach (['SWOOLE_HOOK_FILE', 'SWOOLE_HOOK_STDIO'] as $exclude) {
+                    if (\defined($exclude)) {
+                        $flags &= ~\constant($exclude);
+                    }
+                }
                 $m = new \ReflectionMethod('\\Swoole\\Runtime', 'enableCoroutine');
                 $params = $m->getParameters();
                 $firstType = null;

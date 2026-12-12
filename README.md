@@ -8,9 +8,9 @@
 
 提供两种交付形态：
 
-| 形态 | 产物 | PHP 来源 | opcache | swoole |
-| --- | --- | --- | --- | --- |
-| **A. 单文件二进制** | `dist/think-webworker` | 内嵌 micro.sfx | 需自编 | 需自编 |
+| 形态 | 产物 | PHP 来源 | opcache | event | swoole |
+| --- | --- | --- | --- | --- | --- |
+| **A. 单文件二进制** | `dist/think-webworker` | 内嵌 micro.sfx（默认用 Workerman 官方包） | 需自编 | ✅ | ✅（实验性） |
 | **B. 静态 PHP + phar**（推荐） | `php` + `dist/app.phar` | webman 静态 PHP | ✅ 自带 | ✅ 自带 |
 
 详见 [docs/DEPLOY_PHP.md](docs/DEPLOY_PHP.md)。
@@ -27,6 +27,8 @@
 - 首次无配置时自动生成配置模板
 - 进程模型：多进程 / 守护进程 / reload / status / stop
 - **事件循环可选**：`select`（默认）/ `event` / `ev` / `swoole` / `swow` / `fiber`
+  - 默认内嵌的 Workerman 官方 micro.sfx 已自带 `event` 与 `swoole`，可直接使用 `--event-loop=event`
+  - `event` 实测稳定（32 并发下约 8,000 RPS）；`swoole` 在当前 phar 组合下存在兼容问题，仅作实验性支持
 - 内置 `bench/` 压测与自测脚本，`--profile` 每请求 CPU 剖析
 
 ---
@@ -74,7 +76,7 @@ bash bin/build.sh
 │   └── Runtime/                   # 内置异步引擎（Workerman 5.2.4 + coroutine）
 ├── bin/
 │   ├── build.php                  # 构建：打包 phar + 拼接 micro.sfx
-│   ├── build.sh                   # 构建封装（下载官方 micro.sfx）
+│   ├── build.sh                   # 构建封装（下载 Workerman 官方 micro.sfx，含 event/swoole）
 │   ├── build-opcache.sh           # 构建含 opcache 的 micro.sfx（可选）
 │   └── build-swoole.sh            # 构建含 swoole 的 micro.sfx（可选）
 ├── bench/                         # 压测 / 自测脚本
@@ -283,9 +285,11 @@ GET /slow  wall=1.864ms cpu=1.865ms user=622us sys=1.243ms sys_ratio=0.67 \
 ## 已知限制
 
 - 单文件二进制面向 **Linux x86_64**；其它平台需替换对应 `micro.sfx`。
-- 内嵌 PHP 版本由 `build/micro.sfx` 决定（当前 PHP 8.3）；需要额外扩展
-  （opcache/swoole 等）时可用 `bin/build-opcache.sh` / `bin/build-swoole.sh` 自编，
-  或直接使用静态 PHP + phar 形态。
+- 内嵌 PHP 版本由 `build/micro.sfx` 决定（当前为 Workerman 官方 PHP 8.3.37 包，自带
+  event/swoole/redis/imagick/mongodb 等约 66 个扩展）。可通过 `SFX_URL` 环境变量替换为其它
+  micro.sfx（支持直接 `.sfx` 或含 micro.sfx 的 `.tar.gz`）。
+- 内嵌 micro SAPI 下 `opcache.enable_cli` 默认关闭，且外部 ini 不生效；如需 opcache 请使用
+  静态 PHP + phar 形态（推荐）或用 `bin/build-opcache.sh` 自编并硬编码 ini。
 - micro SAPI 进程退出码恒为 0（PHP micro 的已知行为），不影响服务运行。
 - 请求处理期间会写入 `$_GET/$_POST/$_SERVER` 等超全局以兼容现有业务代码（进程内顺序执行）。
 - 自定义请求类需继承 `ThinkWebworker\Bridge\Support\think\Request`。
