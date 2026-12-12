@@ -56,7 +56,17 @@ final class Swoole implements EventInterface
      */
     public function __construct()
     {
-        Coroutine::set(['hook_flags' => SWOOLE_HOOK_ALL]);
+        // 注意: 不要使用 SWOOLE_HOOK_ALL。它包含 SWOOLE_HOOK_FILE, 会接管文件相关函数
+        // (is_file/file_get_contents/include 等), 导致 phar:// 内的类自动加载失败,
+        // 表现为 "Class ... not found"。
+        // 这里只保留网络/PDO/curl/sleep 等真正需要协程化的 hook。
+        $flags = SWOOLE_HOOK_ALL;
+        foreach (['SWOOLE_HOOK_FILE', 'SWOOLE_HOOK_STDIO'] as $exclude) {
+            if (\defined($exclude)) {
+                $flags &= ~\constant($exclude);
+            }
+        }
+        Coroutine::set(['hook_flags' => $flags]);
     }
 
     /**
