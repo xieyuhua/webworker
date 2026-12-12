@@ -17,6 +17,7 @@ namespace ThinkWebworker\Bridge\Runtime\Events;
 
 use Swoole\Coroutine;
 use Swoole\Event;
+use Swoole\ExitException;
 use Swoole\Process;
 use Swoole\Timer;
 use Throwable;
@@ -50,6 +51,13 @@ final class Swoole implements EventInterface
     private $errorHandler = null;
 
     private bool $stopping = false;
+
+    /**
+     * 协程内 exit() 被 Swoole 转成 ExitException, 状态码暂存于此, 在 run() 顶层真正退出
+     *
+     * @var ?int
+     */
+    private ?int $exitStatus = null;
 
     /**
      * Constructor.
@@ -223,7 +231,17 @@ final class Swoole implements EventInterface
     {
         // Avoid process exit due to no listening
         Timer::tick(100000000, static fn() => null);
-        Event::wait();
+        try {
+            Event::wait();
+        } catch (ExitException $e) {
+            $this->exitStatus = $e->getStatus();
+        }
+        // 协程内调用 exit() 时, Swoole 会抛出 ExitException 而不是结束进程。
+        // 这里在事件循环退出后于顶层真正执行 exit, 保留原始状态码
+        // (如 request_limit 退役用的 exit(0), 语义与其它驱动一致)。
+        if ($this->exitStatus !== null) {
+            exit($this->exitStatus);
+        }
     }
 
     /**
@@ -287,15 +305,63 @@ final class Swoole implements EventInterface
     }
 
     /**
-     * @param callable $func
-     * @param array $args
+     * 取消除当前协程外的所有协程
+     *
+     * 用于 exit 前的清理: 若直接 Event::exit(), Swoole 会对仍处于 sleep 的协程
+     * 打印 "[FATAL ERROR] all coroutines are asleep - deadlock!" 并丢弃事件循环。
+     * 先取消它们并等待退栈即可安静退出。
+     *
+     * 注意: 正在执行不可 hook 的原生调用(如 pdo_sqlite)的协程无法立即取消,
+     * 因此循环等待直到它们返回, 最多等待 timeoutMs 毫秒后仍然退出。
+     *
+     * @param int $timeoutMs
      * @return void
      */
+    private function cancelOtherCoroutines(int $timeoutMs = 1000): void
+    {
+        $currentCid = Coroutine::getCid();
+        foreach (Coroutine::listCoroutines() as $cid) {
+            if ($cid === $currentCid) {
+                continue;
+            }
+            try {
+                Coroutine::cancel($cid);
+            } catch (Throwable $e) {
+                // 忽略: 已结束的协程取消会抛错
+            }
+        }
+
+        $deadline = microtime(true) + $timeoutMs / 1000;
+        while (microtime(true) < $deadline) {
+            $others = 0;
+            foreach (Coroutine::listCoroutines() as $cid) {
+                if ($cid !== $currentCid) {
+                    $others++;
+                }
+            }
+            if ($others === 0) {
+                break;
+            }
+            usleep(10000);
+        }
+    }
+
     private function safeCall(callable $func, array $args = []): void
     {
+        // 已决定退出: 不再派发新回调(如 keep-alive 连接上的新请求), 只等现有协程退栈
+        if ($this->exitStatus !== null) {
+            return;
+        }
         Coroutine::create(function() use ($func, $args) {
             try {
                 $func(...$args);
+            } catch (ExitException $e) {
+                // 协程内 exit() → 记录状态码并退出事件循环, 由 run() 在顶层退出进程。
+                // 注意: 这里不能交给 errorHandler (会走 stopAll 并把 exit 当成错误记录);
+                //       也不能直接 rethrow (Swoole 在协程边界将其转为未捕获致命错误)。
+                $this->exitStatus = $e->getStatus();
+                $this->cancelOtherCoroutines();
+                Event::exit();
             } catch (Throwable $e) {
                 if ($this->errorHandler === null) {
                     echo $e;
